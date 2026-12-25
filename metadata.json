@@ -1,0 +1,6 @@
+{
+  "name": "Chaotic Courtroom",
+  "description": "Persistent multiplayer 3D courtroom comedy sandbox with dynamic roles, lawsuits, physics chaos, dramatic verdicts, and positional voice chat.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

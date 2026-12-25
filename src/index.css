@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #140f0c;
+    color: #f5efe4;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle courtroom scrollbar inside drawers */
+.court-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.court-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+}
+.court-scroll::-webkit-scrollbar-thumb {
+  background: rgba(212, 162, 76, 0.35);
+  border-radius: 3px;
+}
+.court-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 162, 76, 0.55);
+}
+
+@keyframes objection-slam {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.7) rotate(-8deg);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(0.95) rotate(-5deg);
+  }
+  35% {
+    transform: translate(-50%, -50%) scale(1.02) rotate(-5deg);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1) rotate(-5deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.94) rotate(-5deg);
+  }
+}
+
+.animate-objection {
+  animation: objection-slam 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes verdict-reveal {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -18px) scale(0.96);
+  }
+  10% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  85% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.98);
+  }
+}
+
+.animate-verdict {
+  animation: verdict-reveal 4.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

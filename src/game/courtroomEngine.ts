@@ -1,0 +1,1069 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { CourtroomAudio } from './audioEngine';
+import { animateCharacterRig, createCharacterRig, syncCharacterAppearance, type CharacterRig } from './characterFactory';
+import { buildCourtroom, type CourtroomBuildResult } from './courtroomBuilder';
+import { CourtroomEffects } from './effectsManager';
+import { createCourtroomTextures, type CourtroomTextureSet } from './proceduralTextures';
+import { buildPropMesh } from './propFactory';
+import type {
+  ClientMessage,
+  PhysicsPropState,
+  PlayerState,
+  RoomSnapshot,
+} from './types';
+import { COURTROOM_BOUNDS } from './types';
+import type { VoiceChatManager } from './voiceChat';
+
+export interface EngineCallbacks {
+  send: (msg: ClientMessage) => void;
+  onPromptChange: (prompt: string | null) => void;
+  onRedButtonClick: () => void;
+  onGavelClick: () => void;
+  onToggleDrawer: () => void;
+  onPointerLockChange?: (locked: boolean) => void;
+  onContextLost?: () => void;
+}
+
+interface PropVisual {
+  group: THREE.Group;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  targetQuat: THREE.Quaternion;
+  state: PhysicsPropState;
+  dispose: () => void;
+}
+
+// Reusable math objects (zero GC in render loop)
+const _camForward = new THREE.Vector3();
+const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _targetPos = new THREE.Vector3();
+const _lookTarget = new THREE.Vector3();
+const _quatTmp = new THREE.Quaternion();
+
+function detectSoftwareGl(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class CourtroomEngine {
+  private container: HTMLElement;
+  private callbacks: EngineCallbacks;
+  public audio: CourtroomAudio;
+  private voiceChat: VoiceChatManager | null = null;
+
+  private isSoftwareGl: boolean;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private textures: CourtroomTextureSet;
+  private courtroom: CourtroomBuildResult;
+  private effects: CourtroomEffects;
+
+  private frameId = 0;
+  private disposed = false;
+  private lastTime = performance.now();
+  private elapsed = 0;
+
+  private inRoom = false;
+  private localPlayerId: string | null = null;
+  private players = new Map<string, PlayerState>();
+  private rigs = new Map<string, CharacterRig>();
+  private props = new Map<string, PropVisual>();
+  private activeCalledWitnessId: string | null = null;
+
+  // Local player physics / camera state (zoomed-in by default!)
+  private camYaw = 0; // looking toward -Z (Judge)
+  private camPitch = -0.14;
+  private cameraMode: 'third' | 'first' = 'first';
+  private mouseSensitivity = 0.0042;
+  private isPointerLocked = false;
+  private isDragging = false;
+  private dragMoved = 0;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private keys = new Set<string>();
+  private moveSendTimer = 0;
+  private gavelAnimTimer = 0;
+  private gavelIntensity: 'normal' | 'heavy' = 'normal';
+  private buttonPressTimer = 0;
+  private hoveredInteractable: 'red_button' | 'gavel' | null = null;
+  private raycaster = new THREE.Raycaster();
+  private pointerNdc = new THREE.Vector2();
+  private lastPrompt: string | null = null;
+  private resizeObserver: ResizeObserver;
+
+  private nearestProp: PropVisual | null = null;
+  private camInitialized = false;
+
+  constructor(container: HTMLElement, callbacks: EngineCallbacks, audio: CourtroomAudio) {
+    this.container = container;
+    this.callbacks = callbacks;
+    this.audio = audio;
+
+    this.isSoftwareGl = detectSoftwareGl();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const w = Math.max(1, container.clientWidth);
+    const h = Math.max(1, container.clientHeight);
+    this.renderer.setSize(w, h);
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x211914);
+    this.scene.fog = new THREE.FogExp2(0x241a13, 0.021);
+
+    this.camera = new THREE.PerspectiveCamera(50, w / h, 0.08, 80);
+    this.camera.position.set(2.4, 2.55, 1.8);
+    this.camera.lookAt(0, 1.45, -6.2);
+
+    // Procedural studio environment map for crisp brass & leather PBR reflections
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    // Warm sunlit key light streaming through left arched windows + cool Hemisphere fill
+    const hemi = new THREE.HemisphereLight(0xdbe4f0, 0x4b3320, 0.85);
+    this.scene.add(hemi);
+
+    const sunKey = new THREE.DirectionalLight(0xffe1b0, 2.15);
+    sunKey.position.set(-10, 8.5, 2.5);
+    sunKey.castShadow = !this.isSoftwareGl;
+    sunKey.shadow.mapSize.set(2048, 2048);
+    sunKey.shadow.camera.near = 1;
+    sunKey.shadow.camera.far = 32;
+    sunKey.shadow.camera.left = -12;
+    sunKey.shadow.camera.right = 12;
+    sunKey.shadow.camera.top = 12;
+    sunKey.shadow.camera.bottom = -12;
+    sunKey.shadow.bias = -0.0005;
+    sunKey.shadow.normalBias = 0.02;
+    this.scene.add(sunKey);
+
+    const rimFill = new THREE.DirectionalLight(0x9cb9d6, 0.52);
+    rimFill.position.set(8, 5, -7);
+    this.scene.add(rimFill);
+
+    this.textures = createCourtroomTextures(this.renderer.capabilities.getMaxAnisotropy());
+    this.courtroom = buildCourtroom(this.textures);
+    this.scene.add(this.courtroom.group);
+    this.effects = new CourtroomEffects(this.scene, this.textures);
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.bindEvents();
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(container);
+
+    this.lastTime = performance.now();
+    this.tick();
+  }
+
+  public setVoiceChat(vc: VoiceChatManager | null): void {
+    this.voiceChat = vc;
+  }
+
+  public setCameraMode(mode: 'third' | 'first'): void {
+    this.cameraMode = mode;
+  }
+
+  public setMouseSensitivity(s: number): void {
+    this.mouseSensitivity = Math.max(0.001, Math.min(0.012, s));
+  }
+
+  public setBloodEnabled(enabled: boolean): void {
+    this.effects.setBloodEnabled(enabled);
+  }
+
+  public setInRoom(inRoom: boolean, localPlayerId: string | null): void {
+    this.inRoom = inRoom;
+    this.localPlayerId = localPlayerId;
+    if (!inRoom) {
+      this.unlockPointer();
+      this.clearEntities();
+      this.setPrompt(null);
+      this.camInitialized = false;
+    }
+  }
+
+  public unlockPointer(): void {
+    try {
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    } catch {
+      // Ignore environments where pointer lock is restricted
+    }
+  }
+
+  public lockPointer(): void {
+    if (!this.inRoom) return;
+    try {
+      const el = this.renderer.domElement;
+      if (document.pointerLockElement !== el && typeof el.requestPointerLock === 'function') {
+        const maybePromise = el.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          maybePromise.catch(() => {});
+        }
+      }
+    } catch {
+      // Graceful fallback to drag-to-look
+    }
+  }
+
+  public applySnapshot(snapshot: RoomSnapshot): void {
+    this.activeCalledWitnessId = snapshot.activeLawsuit?.calledWitnessId ?? null;
+
+    // Sync players
+    const aliveIds = new Set<string>();
+    for (const p of snapshot.players) {
+      aliveIds.add(p.id);
+      this.upsertPlayer(p);
+    }
+    for (const id of Array.from(this.players.keys())) {
+      if (!aliveIds.has(id)) {
+        this.removePlayer(id);
+      }
+    }
+
+    // Sync props
+    const propIds = new Set<string>();
+    for (const prop of snapshot.props) {
+      propIds.add(prop.id);
+      this.upsertProp(prop);
+    }
+    for (const id of Array.from(this.props.keys())) {
+      if (!propIds.has(id)) {
+        this.removeProp(id);
+      }
+    }
+
+    // Orient camera to match the player's seat facing when first entering the room
+    const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+    if (local && !this.camInitialized) {
+      this.camInitialized = true;
+      this.camYaw = local.yaw + Math.PI;
+      this.camPitch = local.seatedSeatId === 'judge_throne' ? -0.22 : -0.08;
+    }
+  }
+
+  public upsertPlayer(player: PlayerState): void {
+    const existing = this.players.get(player.id);
+    if (!existing) {
+      const rig = createCharacterRig(player, this.textures.contactShadow);
+      this.scene.add(rig.root);
+      this.rigs.set(player.id, rig);
+      this.players.set(player.id, { ...player });
+    } else {
+      // For local player, server is authoritative for fixed seat/standing spot; preserve user's look yaw unless relocated
+      if (player.id === this.localPlayerId) {
+        const dist = Math.hypot(player.x - existing.x, player.z - existing.z);
+        const relocated =
+          player.seatedSeatId !== existing.seatedSeatId ||
+          dist > 0.25 ||
+          Math.abs(player.y - existing.y) > 0.1 ||
+          player.eliminatedUntil !== existing.eliminatedUntil;
+        existing.x = player.x;
+        existing.y = player.y;
+        existing.z = player.z;
+        if (relocated) {
+          existing.yaw = player.yaw;
+          this.camYaw = player.yaw + Math.PI;
+          if (player.seatedSeatId === 'judge_throne') {
+            this.camPitch = -0.22;
+          }
+        }
+        existing.role = player.role;
+        existing.witnessSide = player.witnessSide;
+        existing.seatedSeatId = player.seatedSeatId;
+        existing.heldPropId = player.heldPropId;
+        existing.dynamiteCooldownUntil = player.dynamiteCooldownUntil;
+        existing.isRagdoll = player.isRagdoll;
+        existing.ragdollUntil = player.ragdollUntil;
+        existing.ragdollVx = 0;
+        existing.ragdollVz = 0;
+        existing.eliminatedUntil = player.eliminatedUntil;
+        existing.mutedByJudge = player.mutedByJudge;
+        existing.isSpeaking = player.isSpeaking;
+        existing.speechLevel = player.speechLevel;
+        existing.lastSpeechText = player.lastSpeechText;
+        existing.lastSpeechUntil = player.lastSpeechUntil;
+        existing.name = player.name;
+      } else {
+        Object.assign(existing, player);
+      }
+    }
+  }
+
+  public updateRemotePlayerMove(
+    id: string,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    vy: number,
+    isMoving: boolean,
+    isSprinting: boolean
+  ): void {
+    const p = this.players.get(id);
+    if (!p || id === this.localPlayerId) return;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.yaw = yaw;
+    p.vy = vy;
+    p.isMoving = isMoving;
+    p.isSprinting = isSprinting;
+  }
+
+  public triggerRagdoll(id: string, _vx: number, _vz: number, until: number): void {
+    const p = this.players.get(id);
+    if (!p) return;
+    p.isRagdoll = true;
+    p.ragdollVx = 0;
+    p.ragdollVz = 0;
+    p.ragdollUntil = until;
+    this.audio.playWoodClatter(0.95);
+    if (id === this.localPlayerId) {
+      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.28);
+    }
+  }
+
+  public removePlayer(id: string): void {
+    const rig = this.rigs.get(id);
+    if (rig) {
+      this.scene.remove(rig.root);
+      rig.dispose();
+      this.rigs.delete(id);
+    }
+    this.players.delete(id);
+  }
+
+  public upsertProp(prop: PhysicsPropState): void {
+    const existing = this.props.get(prop.id);
+    if (!existing) {
+      const built = buildPropMesh(prop.kind, this.textures);
+      built.group.position.set(prop.x, prop.y, prop.z);
+      built.group.quaternion.set(prop.qx, prop.qy, prop.qz, prop.qw);
+      this.scene.add(built.group);
+      this.props.set(prop.id, {
+        group: built.group,
+        targetX: prop.x,
+        targetY: prop.y,
+        targetZ: prop.z,
+        targetQuat: new THREE.Quaternion(prop.qx, prop.qy, prop.qz, prop.qw),
+        state: { ...prop },
+        dispose: built.dispose,
+      });
+    } else {
+      Object.assign(existing.state, prop);
+      existing.targetX = prop.x;
+      existing.targetY = prop.y;
+      existing.targetZ = prop.z;
+      existing.targetQuat.set(prop.qx, prop.qy, prop.qz, prop.qw);
+    }
+  }
+
+  public applyPropsTick(
+    updates: Array<Pick<PhysicsPropState, 'id' | 'x' | 'y' | 'z' | 'qx' | 'qy' | 'qz' | 'qw' | 'vx' | 'vy' | 'vz' | 'heldById' | 'knockedOver'>>
+  ): void {
+    for (const u of updates) {
+      const pv = this.props.get(u.id);
+      if (!pv) continue;
+      // Trigger wood clatter sound when a fast prop hits floor
+      if (pv.state.vy < -3.2 && u.vy >= -0.2) {
+        this.audio.playWoodClatter(Math.min(1, Math.abs(pv.state.vy) / 8));
+      }
+      pv.state.heldById = u.heldById;
+      pv.state.knockedOver = u.knockedOver;
+      pv.state.vx = u.vx;
+      pv.state.vy = u.vy;
+      pv.state.vz = u.vz;
+      pv.targetX = u.x;
+      pv.targetY = u.y;
+      pv.targetZ = u.z;
+      pv.targetQuat.set(u.qx, u.qy, u.qz, u.qw);
+    }
+  }
+
+  public replaceAllProps(props: PhysicsPropState[]): void {
+    for (const pv of this.props.values()) {
+      this.scene.remove(pv.group);
+      pv.dispose();
+    }
+    this.props.clear();
+    for (const p of props) this.upsertProp(p);
+  }
+
+  public removeProp(propId: string): void {
+    const pv = this.props.get(propId);
+    if (!pv) return;
+    this.scene.remove(pv.group);
+    pv.dispose();
+    this.props.delete(propId);
+  }
+
+  public triggerGavelEffect(intensity: 'normal' | 'heavy'): void {
+    this.gavelIntensity = intensity;
+    this.gavelAnimTimer = intensity === 'heavy' ? 0.62 : 0.34;
+    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, intensity === 'heavy' ? 0.28 : 0.14);
+    this.audio.playGavel(intensity === 'heavy');
+  }
+
+  public triggerRedButtonPress(): void {
+    this.buttonPressTimer = 0.42;
+    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.12);
+    this.audio.playRedButtonClick();
+  }
+
+  public triggerVerdictEffect(verdict: 'guilty' | 'not_guilty', pos: { x: number; y: number; z: number }): void {
+    this.gavelIntensity = 'heavy';
+    this.gavelAnimTimer = 0.65;
+    if (verdict === 'guilty') {
+      this.audio.playGuiltyExplosion();
+      this.effects.spawnGuiltyExplosion(pos.x, pos.y, pos.z);
+    } else {
+      this.audio.playNotGuiltyFanfare();
+      this.effects.spawnNotGuiltyConfetti(pos.x, pos.y, pos.z);
+    }
+  }
+
+  public triggerPaperBurst(x: number, y: number, z: number): void {
+    this.audio.playPaperScatter();
+    this.effects.spawnPaperBurst(x, y, z, 20);
+  }
+
+  public triggerTomatoSplash(x: number, y: number, z: number, nx: number, ny: number, nz: number): void {
+    this.audio.playTomatoSplat();
+    this.effects.spawnTomatoSplash(x, y, z, nx, ny, nz);
+  }
+
+  public triggerDynamiteExplosion(x: number, y: number, z: number): void {
+    this.audio.playDynamiteExplosion();
+    this.effects.spawnDynamiteExplosion(x, y, z);
+    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.42);
+  }
+
+  public clearBlood(): void {
+    this.effects.clearBlood();
+  }
+
+  public triggerInteract(): void {
+    const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+    if (!local || local.eliminatedUntil > Date.now()) return;
+
+    if (local.heldPropId) {
+      this.callbacks.send({ type: 'prop:drop' });
+      return;
+    }
+    if (this.nearestProp && this.nearestProp.state.canPickUp && !this.nearestProp.state.heldById) {
+      this.callbacks.send({ type: 'prop:pickup', propId: this.nearestProp.state.id });
+    }
+  }
+
+  public triggerThrow(): void {
+    const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+    if (!local || !local.heldPropId) return;
+    this.camera.getWorldDirection(_camForward);
+    this.callbacks.send({
+      type: 'prop:throw',
+      dirX: _camForward.x,
+      dirY: Math.max(-0.85, _camForward.y + 0.12),
+      dirZ: _camForward.z,
+      power: 12.2,
+    });
+  }
+
+  public triggerKnock(): void {
+    const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+    if (!local) return;
+    this.camera.getWorldDirection(_camForward);
+    const target = this.findNearestProp(local, 2.75, true);
+    if (target) {
+      this.callbacks.send({
+        type: 'prop:knock',
+        propId: target.state.id,
+        dirX: _camForward.x,
+        dirZ: _camForward.z,
+        power: 8.5,
+      });
+      this.audio.playWoodClatter(0.75);
+    }
+  }
+
+  private clearEntities(): void {
+    for (const rig of this.rigs.values()) {
+      this.scene.remove(rig.root);
+      rig.dispose();
+    }
+    this.rigs.clear();
+    this.players.clear();
+    for (const pv of this.props.values()) {
+      this.scene.remove(pv.group);
+      pv.dispose();
+    }
+    this.props.clear();
+    this.effects.clearBlood();
+  }
+
+  private bindEvents(): void {
+    const el = this.renderer.domElement;
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      this.callbacks.onContextLost?.();
+    };
+    el.addEventListener('webglcontextlost', onContextLost);
+
+    const raycastCenter = (): 'red_button' | 'gavel' | null => {
+      this.pointerNdc.set(0, 0);
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const hits = this.raycaster.intersectObjects(
+        [...this.courtroom.redButtonInteractMeshes, ...this.courtroom.gavelInteractMeshes],
+        false
+      );
+      if (hits.length > 0) {
+        const tag = hits[0].object.userData.interactable;
+        if (tag === 'red_button' || tag === 'gavel') return tag;
+      }
+      return null;
+    };
+
+    const raycastBench = (clientX: number, clientY: number): 'red_button' | 'gavel' | null => {
+      if (this.isPointerLocked) return raycastCenter();
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const hits = this.raycaster.intersectObjects(
+        [...this.courtroom.redButtonInteractMeshes, ...this.courtroom.gavelInteractMeshes],
+        false
+      );
+      if (hits.length > 0) {
+        const tag = hits[0].object.userData.interactable;
+        if (tag === 'red_button' || tag === 'gavel') return tag;
+      }
+      return null;
+    };
+
+    const triggerBenchHit = (hit: 'red_button' | 'gavel' | null): boolean => {
+      if (hit === 'red_button') {
+        this.triggerRedButtonPress();
+        this.callbacks.onRedButtonClick();
+        return true;
+      }
+      if (hit === 'gavel') {
+        this.callbacks.onGavelClick();
+        return true;
+      }
+      return false;
+    };
+
+    const onPointerLockChange = () => {
+      this.isPointerLocked = document.pointerLockElement === el;
+      if (this.isPointerLocked) {
+        this.isDragging = false;
+        el.style.cursor = 'none';
+      } else {
+        el.style.cursor = this.hoveredInteractable ? 'pointer' : 'grab';
+      }
+      this.callbacks.onPointerLockChange?.(this.isPointerLocked);
+    };
+
+    const onMouseDownWindow = (e: MouseEvent) => {
+      if (e.button === 1 && this.inRoom) {
+        e.preventDefault();
+        if (this.isPointerLocked) {
+          this.unlockPointer();
+        } else {
+          this.lockPointer();
+        }
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 1 && this.inRoom) {
+        e.preventDefault();
+      }
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      this.audio.unlock();
+      // Always keep mic live once user interacts with the page
+      this.voiceChat?.setMode('open');
+      if (!this.inRoom) return;
+
+      if (e.button === 1) {
+        e.preventDefault();
+        return;
+      }
+
+      if (this.isPointerLocked) {
+        if (e.button === 0) {
+          const hit = raycastCenter();
+          if (!triggerBenchHit(hit)) {
+            const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+            if (local?.heldPropId) {
+              this.triggerThrow();
+            }
+          }
+        }
+        return;
+      }
+
+      if (e.button === 0 || e.button === 2) {
+        this.isDragging = true;
+        this.dragMoved = 0;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!this.inRoom) return;
+      if (this.isPointerLocked) {
+        this.camYaw -= e.movementX * this.mouseSensitivity;
+        this.camPitch = THREE.MathUtils.clamp(
+          this.camPitch - e.movementY * this.mouseSensitivity,
+          -1.05,
+          0.78
+        );
+        this.hoveredInteractable = raycastCenter();
+      } else if (this.isDragging) {
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.dragMoved += Math.abs(dx) + Math.abs(dy);
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.camYaw -= dx * this.mouseSensitivity;
+        this.camPitch = THREE.MathUtils.clamp(this.camPitch - dy * this.mouseSensitivity, -1.05, 0.78);
+      } else {
+        const hit = raycastBench(e.clientX, e.clientY);
+        this.hoveredInteractable = hit;
+        el.style.cursor = hit ? 'pointer' : 'grab';
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (this.isPointerLocked || e.button === 1) {
+        this.isDragging = false;
+        return;
+      }
+      const wasClick = this.isDragging && this.dragMoved < 8;
+      this.isDragging = false;
+      if (wasClick && this.inRoom) {
+        const hit = raycastBench(e.clientX, e.clientY);
+        if (!triggerBenchHit(hit)) {
+          if (e.button === 0) {
+            this.lockPointer();
+          }
+        }
+      }
+    };
+
+    const onContextMenu = (e: MouseEvent) => e.preventDefault();
+
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    window.addEventListener('mousedown', onMouseDownWindow);
+    window.addEventListener('auxclick', onAuxClick);
+    el.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    el.addEventListener('contextmenu', onContextMenu);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      const code = e.code;
+      this.keys.add(code);
+      if (!this.inRoom) return;
+
+      if (code === 'Digit1') {
+        this.audio.unlock();
+        this.callbacks.send({ type: 'item:equip', kind: 'tomato' });
+      } else if (code === 'Digit2') {
+        this.audio.unlock();
+        this.callbacks.send({ type: 'item:equip', kind: 'dynamite' });
+      } else if (code === 'KeyE') this.triggerInteract();
+      else if (code === 'KeyF') this.triggerThrow();
+      else if (code === 'KeyQ') this.triggerKnock();
+      else if (code === 'Tab') {
+        e.preventDefault();
+        this.callbacks.onToggleDrawer();
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      this.keys.delete(e.code);
+    };
+    const onBlur = () => {
+      this.keys.clear();
+      this.isDragging = false;
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+
+    // Store cleanup on instance
+    this.cleanupEvents = () => {
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      window.removeEventListener('mousedown', onMouseDownWindow);
+      window.removeEventListener('auxclick', onAuxClick);
+      el.removeEventListener('webglcontextlost', onContextLost);
+      el.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      el.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }
+
+  private cleanupEvents: () => void = () => {};
+
+  private handleResize(): void {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  }
+
+  private findNearestProp(local: PlayerState, maxDist: number, knockOnly = false): PropVisual | null {
+    let best: PropVisual | null = null;
+    let bestD = maxDist;
+    for (const pv of this.props.values()) {
+      if (pv.state.heldById) continue;
+      if (knockOnly ? !pv.state.canKnock : !pv.state.canPickUp) continue;
+      const d = Math.hypot(local.x - pv.group.position.x, local.z - pv.group.position.z);
+      if (d < bestD && Math.abs(local.y + 0.8 - pv.group.position.y) < 1.8) {
+        bestD = d;
+        best = pv;
+      }
+    }
+    return best;
+  }
+
+  private setPrompt(text: string | null): void {
+    if (text !== this.lastPrompt) {
+      this.lastPrompt = text;
+      this.callbacks.onPromptChange(text);
+    }
+  }
+
+  private updateLocalPlayer(dt: number, now: number): void {
+    const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+    if (!local) return;
+
+    const eliminated = local.eliminatedUntil > now;
+    // Players cannot walk around — everyone stays seated (or standing in overflow) and can freely look around.
+    local.isMoving = false;
+    local.isSprinting = false;
+    local.vy = 0;
+
+    if (!eliminated && !local.isRagdoll) {
+      local.yaw = this.camYaw + Math.PI;
+
+      // Update contextual prompt (only shows physical object hints)
+      if (this.hoveredInteractable === 'red_button') {
+        this.setPrompt('Click RED button · Declare Guilty');
+      } else if (this.hoveredInteractable === 'gavel') {
+        this.setPrompt('Click Hammer · Deafening Slam');
+      } else if (local.heldPropId) {
+        const held = this.props.get(local.heldPropId);
+        if (held?.state.kind === 'tomato') {
+          this.setPrompt('Click / F · Throw Tomato   |   E · Drop');
+        } else if (held?.state.kind === 'dynamite') {
+          this.setPrompt('Click / F · Throw Dynamite   |   E · Drop');
+        } else {
+          this.setPrompt(`Click / F · Throw ${held?.state.label ?? 'prop'}   |   E · Drop`);
+        }
+      } else {
+        this.nearestProp = this.findNearestProp(local, 2.25, false);
+        if (this.nearestProp) {
+          this.setPrompt(`E · Pick up ${this.nearestProp.state.label}   |   Q · Knock over`);
+        } else {
+          this.setPrompt(null);
+        }
+      }
+    } else if (local.isRagdoll) {
+      this.setPrompt('Ouch! Recovering...');
+    } else {
+      this.setPrompt('You were exploded out of court! Returning shortly...');
+    }
+
+    // Throttled look-direction emit (20 Hz) — position stays anchored at server seat/standing spot
+    this.moveSendTimer += dt;
+    if (this.moveSendTimer >= 0.05) {
+      this.moveSendTimer = 0;
+      this.callbacks.send({
+        type: 'player:move',
+        x: local.x,
+        y: local.y,
+        z: local.z,
+        yaw: local.yaw,
+        vy: 0,
+        isMoving: false,
+        isSprinting: false,
+      });
+    }
+
+    // Camera follow
+    const shakeX = (Math.random() - 0.5) * this.effects.shakeAmount;
+    const shakeY = (Math.random() - 0.5) * this.effects.shakeAmount;
+    if (this.cameraMode === 'first' && !eliminated) {
+      _targetPos.set(local.x + shakeX, local.y + (local.seatedSeatId ? 1.52 : 1.68) + shakeY, local.z);
+      this.camera.position.lerp(_targetPos, 1 - Math.exp(-18 * dt));
+      _lookTarget.set(
+        local.x - Math.sin(this.camYaw) * Math.cos(this.camPitch) * 6,
+        this.camera.position.y + Math.sin(this.camPitch) * 6,
+        local.z - Math.cos(this.camYaw) * Math.cos(this.camPitch) * 6
+      );
+      this.camera.lookAt(_lookTarget);
+      const localRig = this.rigs.get(local.id);
+      if (localRig) localRig.root.visible = false;
+    } else {
+      const dist = 2.35; // Zoomed-in close-up camera even in 3rd-person!
+      const desiredX = THREE.MathUtils.clamp(
+        local.x + Math.sin(this.camYaw) * Math.cos(this.camPitch) * dist,
+        COURTROOM_BOUNDS.minX + 0.4,
+        COURTROOM_BOUNDS.maxX - 0.4
+      );
+      const desiredZ = THREE.MathUtils.clamp(
+        local.z + Math.cos(this.camYaw) * Math.cos(this.camPitch) * dist,
+        COURTROOM_BOUNDS.minZ + 0.4,
+        COURTROOM_BOUNDS.maxZ - 0.4
+      );
+      const desiredY = THREE.MathUtils.clamp(
+        local.y + 1.85 - Math.sin(this.camPitch) * dist,
+        0.95,
+        COURTROOM_BOUNDS.ceilingY - 0.6
+      );
+      _targetPos.set(desiredX + shakeX, desiredY + shakeY, desiredZ);
+      this.camera.position.lerp(_targetPos, 1 - Math.exp(-10 * dt));
+      _lookTarget.set(local.x, local.y + 1.25, local.z);
+      this.camera.lookAt(_lookTarget);
+    }
+
+    // Update WebRTC positional audio listener
+    this.camera.getWorldDirection(_camForward);
+    this.voiceChat?.updateSpatialListener(
+      this.camera.position.x,
+      this.camera.position.y,
+      this.camera.position.z,
+      _camForward.x,
+      _camForward.y,
+      _camForward.z
+    );
+    this.voiceChat?.sampleLocalMic(now);
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (!gl.fenceSync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) return;
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private tick = (): void => {
+    if (this.disposed) return;
+    const nowPerf = performance.now();
+    const dt = Math.min(0.06, Math.max(0.001, (nowPerf - this.lastTime) / 1000));
+    this.lastTime = nowPerf;
+    this.elapsed += dt;
+    const nowEpoch = Date.now();
+
+    if (this.inRoom) {
+      this.updateLocalPlayer(dt, nowEpoch);
+    } else {
+      // Smooth warm cinematic courtroom showcase orbit on main menu
+      const orbitA = Math.sin(this.elapsed * 0.14) * 0.65;
+      this.camera.position.set(Math.sin(orbitA) * 7.2, 3.85 + Math.sin(this.elapsed * 0.25) * 0.25, 5.2 + Math.cos(orbitA) * 1.4);
+      this.camera.lookAt(0, 1.5, -4.6);
+    }
+
+    // Animate Judge Gavel slam
+    if (this.gavelAnimTimer > 0) {
+      this.gavelAnimTimer = Math.max(0, this.gavelAnimTimer - dt);
+      const wave =
+        this.gavelIntensity === 'heavy'
+          ? Math.abs(Math.sin(this.gavelAnimTimer * 21))
+          : Math.sin((this.gavelAnimTimer / 0.34) * Math.PI);
+      this.courtroom.gavelPivot.rotation.z = wave * 0.88 - 0.16;
+    } else {
+      const hoverLift = this.hoveredInteractable === 'gavel' ? 0.36 : 0.22;
+      this.courtroom.gavelPivot.rotation.z = THREE.MathUtils.damp(this.courtroom.gavelPivot.rotation.z, hoverLift, 10, dt);
+    }
+
+    // Animate physical 3D RED button press & hover glow
+    if (this.buttonPressTimer > 0) {
+      this.buttonPressTimer = Math.max(0, this.buttonPressTimer - dt);
+      const pressed = this.buttonPressTimer > 0.18;
+      this.courtroom.redButtonCap.position.y = THREE.MathUtils.damp(
+        this.courtroom.redButtonCap.position.y,
+        pressed ? 0.18 : 0.255,
+        24,
+        dt
+      );
+      this.courtroom.redButtonMat.emissiveIntensity = pressed ? 1.45 : 0.65;
+    } else {
+      this.courtroom.redButtonCap.position.y = THREE.MathUtils.damp(
+        this.courtroom.redButtonCap.position.y,
+        0.255,
+        14,
+        dt
+      );
+      this.courtroom.redButtonMat.emissiveIntensity = THREE.MathUtils.damp(
+        this.courtroom.redButtonMat.emissiveIntensity,
+        this.hoveredInteractable === 'red_button' ? 0.88 : 0.42,
+        10,
+        dt
+      );
+    }
+
+    // Gentle highlight on witness stand when a witness is called
+    const wMat = this.courtroom.witnessHighlight.material as THREE.MeshBasicMaterial;
+    const targetOpacity = this.activeCalledWitnessId ? 0.52 + Math.sin(this.elapsed * 4) * 0.18 : 0;
+    wMat.opacity = THREE.MathUtils.damp(wMat.opacity, targetOpacity, 6, dt);
+
+    // Update all character rigs & remote voice positions
+    for (const [id, player] of this.players.entries()) {
+      const rig = this.rigs.get(id);
+      if (!rig) continue;
+
+      if (id === this.localPlayerId) {
+        rig.root.position.set(player.x, player.y, player.z);
+        rig.root.rotation.y = player.yaw;
+      } else {
+        rig.currentX = THREE.MathUtils.damp(rig.currentX, player.x, 12, dt);
+        rig.currentY = THREE.MathUtils.damp(rig.currentY, player.y, 12, dt);
+        rig.currentZ = THREE.MathUtils.damp(rig.currentZ, player.z, 12, dt);
+        rig.root.position.set(rig.currentX, rig.currentY, rig.currentZ);
+        // Smooth yaw angle wrap
+        let deltaYaw = player.yaw - rig.currentYaw;
+        while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
+        while (deltaYaw < -Math.PI) deltaYaw += Math.PI * 2;
+        rig.currentYaw += deltaYaw * (1 - Math.exp(-12 * dt));
+        rig.root.rotation.y = rig.currentYaw;
+
+        this.voiceChat?.updatePeerPosition(id, rig.currentX, rig.currentY, rig.currentZ, player.mutedByJudge);
+      }
+
+      syncCharacterAppearance(rig, player, nowEpoch);
+      animateCharacterRig(rig, player, dt, nowEpoch, this.elapsed);
+      if (id === this.localPlayerId && this.cameraMode === 'first' && player.eliminatedUntil <= nowEpoch) {
+        rig.root.visible = false;
+      }
+    }
+
+    // Interpolate physics props (with crisp first-person held viewmodel for local player)
+    for (const pv of this.props.values()) {
+      if (pv.state.heldById) {
+        const holder = this.players.get(pv.state.heldById);
+        if (holder) {
+          if (
+            pv.state.heldById === this.localPlayerId &&
+            this.cameraMode === 'first' &&
+            holder.eliminatedUntil <= nowEpoch
+          ) {
+            this.camera.getWorldDirection(_camForward);
+            _camRight.crossVectors(_camForward, this.camera.up).normalize();
+            _camUp.crossVectors(_camRight, _camForward).normalize();
+            const bob = Math.sin(this.elapsed * 3.2) * 0.012;
+            pv.group.position
+              .copy(this.camera.position)
+              .addScaledVector(_camForward, 0.56)
+              .addScaledVector(_camRight, 0.27)
+              .addScaledVector(_camUp, -0.21 + bob);
+            pv.group.quaternion.copy(this.camera.quaternion);
+            if (pv.state.kind === 'dynamite') {
+              pv.group.rotateZ(-0.28);
+              pv.group.rotateX(0.35);
+            }
+            continue;
+          }
+          pv.group.position.set(
+            holder.x + Math.sin(holder.yaw) * 0.62,
+            holder.y + 1.18,
+            holder.z + Math.cos(holder.yaw) * 0.62
+          );
+          pv.group.rotation.set(0, holder.yaw, 0);
+          continue;
+        }
+      }
+      const lerpF = 1 - Math.exp(-14 * dt);
+      pv.group.position.x = THREE.MathUtils.lerp(pv.group.position.x, pv.targetX, lerpF);
+      pv.group.position.y = THREE.MathUtils.lerp(pv.group.position.y, pv.targetY, lerpF);
+      pv.group.position.z = THREE.MathUtils.lerp(pv.group.position.z, pv.targetZ, lerpF);
+      _quatTmp.copy(pv.group.quaternion).slerp(pv.targetQuat, lerpF);
+      pv.group.quaternion.copy(_quatTmp);
+    }
+
+    this.effects.update(dt, this.elapsed);
+    this.renderer.render(this.scene, this.camera);
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
+    this.resizeObserver.disconnect();
+    this.cleanupEvents();
+    this.clearEntities();
+    this.effects.dispose();
+    this.courtroom.disposables.forEach((d) => d.dispose());
+    this.textures.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode) {
+      this.renderer.domElement.parentNode.removeChild(this.renderer.domElement);
+    }
+  }
+}

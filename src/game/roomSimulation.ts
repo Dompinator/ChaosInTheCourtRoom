@@ -1,0 +1,1335 @@
+import {
+  COURTROOM_BOUNDS,
+  COURTROOM_SEATS,
+  resolveRolePlacement,
+  type ChatFeedItem,
+  type ClientMessage,
+  type CourtRole,
+  type EvidenceItem,
+  type EvidencePropKind,
+  type LawsuitState,
+  type ObjectionEvent,
+  type PhysicsPropKind,
+  type PhysicsPropState,
+  type PlayerState,
+  type RoomSnapshot,
+  type ServerMessage,
+  type VerdictRecord,
+  type WitnessSide,
+} from './types';
+
+const OUTFIT_PALETTE = [
+  '#354f6b',
+  '#5e3a32',
+  '#3f5946',
+  '#5a4766',
+  '#7a5a32',
+  '#3b4752',
+  '#6e3f4b',
+  '#465b5e',
+];
+
+const GRAVITY = -16.5;
+
+function makeId(prefix = 'id'): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${rand}`;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function sanitizeText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function normalizeQuat(prop: PhysicsPropState): void {
+  const len = Math.hypot(prop.qx, prop.qy, prop.qz, prop.qw);
+  if (len > 1e-6) {
+    prop.qx /= len;
+    prop.qy /= len;
+    prop.qz /= len;
+    prop.qw /= len;
+  } else {
+    prop.qx = 0;
+    prop.qy = 0;
+    prop.qz = 0;
+    prop.qw = 1;
+  }
+}
+
+function integrateAngularVelocity(prop: PhysicsPropState, dt: number): void {
+  const { avx, avy, avz, qx, qy, qz, qw } = prop;
+  if (Math.abs(avx) + Math.abs(avy) + Math.abs(avz) < 0.001) return;
+  const halfDt = 0.5 * dt;
+  const dqX = (avx * qw + avy * qz - avz * qy) * halfDt;
+  const dqY = (avy * qw + avz * qx - avx * qz) * halfDt;
+  const dqZ = (avz * qw + avx * qy - avy * qx) * halfDt;
+  const dqW = (-avx * qx - avy * qy - avz * qz) * halfDt;
+  prop.qx += dqX;
+  prop.qy += dqY;
+  prop.qz += dqZ;
+  prop.qw += dqW;
+  normalizeQuat(prop);
+}
+
+export function createInitialCourtProps(): Map<string, PhysicsPropState> {
+  const map = new Map<string, PhysicsPropState>();
+  const add = (
+    id: string,
+    kind: PhysicsPropKind,
+    label: string,
+    x: number,
+    y: number,
+    z: number,
+    radius: number,
+    halfHeight: number,
+    mass: number,
+    canPickUp: boolean,
+    canKnock: boolean
+  ) => {
+    map.set(id, {
+      id,
+      kind,
+      label,
+      x,
+      y,
+      z,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+      qw: 1,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      avx: 0,
+      avy: 0,
+      avz: 0,
+      heldById: null,
+      knockedOver: false,
+      mass,
+      radius,
+      halfHeight,
+      homeX: x,
+      homeY: y,
+      homeZ: z,
+      canPickUp,
+      canKnock,
+    });
+  };
+
+  add('prop_book_judge', 'book', 'Supreme Rulebook', -0.95, 1.56, -6.62, 0.18, 0.07, 1.1, true, true);
+  add('prop_mug_judge', 'mug', 'Judge’s Coffee Mug', 1.12, 1.56, -6.65, 0.09, 0.09, 0.5, true, true);
+
+  add('prop_papers_p1', 'paper_stack', 'Plaintiff Briefs', -2.55, 0.88, -2.58, 0.2, 0.08, 0.7, true, true);
+  add('prop_briefcase_p', 'briefcase', 'Plaintiff Briefcase', -4.05, 0.96, -2.62, 0.26, 0.16, 1.6, true, true);
+  add('prop_mug_p', 'mug', 'Courtroom Coffee', -3.3, 0.89, -2.42, 0.09, 0.09, 0.5, true, true);
+  add('prop_sandwich_exhibit', 'sandwich', 'Suspicious Sandwich', -2.95, 0.88, -2.35, 0.14, 0.07, 0.35, true, true);
+
+  add('prop_papers_d1', 'paper_stack', 'Defense Motions', 2.55, 0.88, -2.58, 0.2, 0.08, 0.7, true, true);
+  add('prop_briefcase_d', 'briefcase', 'Defense Briefcase', 4.05, 0.96, -2.62, 0.26, 0.16, 1.6, true, true);
+  add('prop_pitcher_d', 'pitcher', 'Water Pitcher', 3.25, 0.95, -2.48, 0.12, 0.14, 0.9, true, true);
+  add('prop_stamp_d', 'stamp', 'Official Stamp', 2.9, 0.89, -2.35, 0.09, 0.09, 0.45, true, true);
+
+  add('prop_chair_p1', 'chair', 'Wooden Chair', -1.15, 0.44, -1.35, 0.32, 0.44, 2.2, true, true);
+  add('prop_chair_d1', 'chair', 'Wooden Chair', 1.15, 0.44, -1.35, 0.32, 0.44, 2.2, true, true);
+  add('prop_chair_p2', 'chair', 'Counsel Chair', -6.35, 0.44, -1.8, 0.32, 0.44, 2.2, true, true);
+  add('prop_chair_d2', 'chair', 'Counsel Chair', 6.35, 0.44, -1.8, 0.32, 0.44, 2.2, true, true);
+
+  add('prop_plant_left', 'plant', 'Courtroom Fern', -7.2, 0.55, -7.8, 0.34, 0.55, 2.6, false, true);
+  add('prop_plant_right', 'plant', 'Courtroom Fern', 7.2, 0.55, -7.8, 0.34, 0.55, 2.6, false, true);
+  add('prop_trash_left', 'trash_can', 'Trash Can', -6.9, 0.32, 1.6, 0.24, 0.32, 1.2, true, true);
+  add('prop_trash_right', 'trash_can', 'Trash Can', 6.9, 0.32, 1.6, 0.24, 0.32, 1.2, true, true);
+  add('prop_mic_stand', 'mic_stand', 'Spare Mic Stand', 0, 0.72, -3.55, 0.16, 0.72, 1.4, true, true);
+  add('prop_book_floor', 'book', 'Tax Code Vol. IX', 0.55, 0.08, 0.15, 0.2, 0.08, 1.1, true, true);
+  add('prop_folder_spare', 'folder', 'Mystery Dossier', -0.65, 0.06, -0.2, 0.18, 0.06, 0.5, true, true);
+
+  return map;
+}
+
+export interface RoomTransportCallbacks {
+  sendTo: (playerId: string, msg: ServerMessage) => void;
+  broadcast: (msg: ServerMessage) => void;
+  broadcastExcept: (excludeId: string, msg: ServerMessage) => void;
+}
+
+/**
+ * Pure TypeScript authoritative courtroom simulation.
+ * Runs identically inside the browser Host for GitHub Pages PeerJS P2P rooms.
+ */
+export class BrowserRoomSimulation {
+  public readonly roomCode: string;
+  public readonly roomName: string;
+  private hostId: string | null = null;
+  private judgeId: string | null = null;
+  private lobbyStarted = false;
+  private suerId: string | null = null;
+  private orderLockActive = false;
+  private nextCaseNumber = 1;
+  private players = new Map<string, PlayerState>();
+  private activeLawsuit: LawsuitState | null = null;
+  private lawsuitQueue: LawsuitState[] = [];
+  private pastVerdicts: VerdictRecord[] = [];
+  private objections: ObjectionEvent[] = [];
+  private props: Map<string, PhysicsPropState> = createInitialCourtProps();
+  private feed: ChatFeedItem[] = [];
+  private transport: RoomTransportCallbacks;
+  private tickTimer: ReturnType<typeof setInterval>;
+  private lastTick = Date.now();
+  private tickCounter = 0;
+
+  constructor(roomCode: string, roomName: string, transport: RoomTransportCallbacks) {
+    this.roomCode = roomCode;
+    this.roomName = sanitizeText(roomName, 36) || `Courtroom ${roomCode}`;
+    this.transport = transport;
+    this.tickTimer = setInterval(() => this.tick(), 50);
+  }
+
+  public dispose(): void {
+    clearInterval(this.tickTimer);
+  }
+
+  public addPlayer(id: string, rawName: string): PlayerState {
+    const cleanName = sanitizeText(rawName, 24) || `Citizen ${Math.floor(Math.random() * 900 + 100)}`;
+    const isFirst = this.players.size === 0;
+    const role: CourtRole = isFirst ? 'judge' : 'spectator';
+
+    const placement = resolveRolePlacement(role, id, this.players.values());
+
+    const player: PlayerState = {
+      id,
+      name: cleanName,
+      role,
+      witnessSide: 'neutral',
+      x: placement.x,
+      y: placement.y,
+      z: placement.z,
+      yaw: placement.yaw,
+      vy: 0,
+      isMoving: false,
+      isSprinting: false,
+      seatedSeatId: placement.seatId,
+      heldPropId: null,
+      isRagdoll: false,
+      ragdollUntil: 0,
+      ragdollVx: 0,
+      ragdollVz: 0,
+      eliminatedUntil: 0,
+      mutedByJudge: false,
+      isSpeaking: false,
+      speechLevel: 0,
+      outfitColor: OUTFIT_PALETTE[this.players.size % OUTFIT_PALETTE.length],
+      wins: 0,
+      losses: 0,
+      guiltyCount: 0,
+      lastSpeechText: null,
+      lastSpeechUntil: 0,
+      dynamiteCooldownUntil: 0,
+      joinedAt: Date.now(),
+    };
+
+    this.players.set(id, player);
+    if (!this.hostId) this.hostId = id;
+    if (!this.judgeId) this.judgeId = id;
+
+    this.transport.sendTo(id, {
+      type: 'welcome',
+      playerId: id,
+      snapshot: this.buildSnapshot(),
+    });
+    this.transport.broadcastExcept(id, { type: 'player:joined', player });
+    this.pushFeed({
+      id: makeId('msg'),
+      senderName: 'Court Clerk',
+      senderRole: 'system',
+      text: `${player.name} entered the courtroom${isFirst ? ' as the Judge' : ''}.`,
+      kind: 'system',
+      timestamp: Date.now(),
+    });
+    return player;
+  }
+
+  public removePlayer(id: string): void {
+    const player = this.players.get(id);
+    if (!player) return;
+    if (player.heldPropId) {
+      const prop = this.props.get(player.heldPropId);
+      if (prop) prop.heldById = null;
+    }
+    this.players.delete(id);
+    if (this.players.size === 0) return;
+
+    if (this.hostId === id) {
+      this.hostId = this.players.keys().next().value ?? null;
+    }
+    if (this.judgeId === id) {
+      const nextJudge = this.players.values().next().value ?? null;
+      this.judgeId = nextJudge ? nextJudge.id : null;
+      if (nextJudge) {
+        nextJudge.role = 'judge';
+        this.movePlayerToRoleSpot(nextJudge, 'judge');
+      }
+    }
+    if (this.players.size < 3 && !this.activeLawsuit) {
+      this.lobbyStarted = false;
+      this.suerId = null;
+    } else if (this.suerId === id) {
+      const nextSuer = this.pickNextSuer();
+      this.suerId = nextSuer?.id ?? null;
+      if (nextSuer) {
+        nextSuer.role = 'plaintiff';
+        this.movePlayerToRoleSpot(nextSuer, 'plaintiff');
+      }
+    }
+    this.transport.broadcast({
+      type: 'player:left',
+      playerId: id,
+      newJudgeId: this.judgeId,
+      newHostId: this.hostId,
+    });
+    this.broadcastSnapshot();
+    this.pushFeed({
+      id: makeId('msg'),
+      senderName: 'Court Clerk',
+      senderRole: 'system',
+      text: `${player.name} left the courtroom.`,
+      kind: 'system',
+      timestamp: Date.now(),
+    });
+  }
+
+  public handleMessage(senderId: string, msg: ClientMessage): void {
+    const player = this.players.get(senderId);
+    if (!player) return;
+
+    switch (msg.type) {
+      case 'lobby:start': {
+        if (player.id !== this.hostId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the host can start the court.' });
+          return;
+        }
+        if (this.players.size < 3) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: `Need at least 3 players to start (${this.players.size}/3).`,
+          });
+          return;
+        }
+        this.lobbyStarted = true;
+        const existingPlaintiff = Array.from(this.players.values()).find(
+          (p) => p.id !== this.judgeId && p.role === 'plaintiff'
+        );
+        const suer = existingPlaintiff ?? this.pickNextSuer();
+        if (suer) {
+          this.suerId = suer.id;
+          suer.role = 'plaintiff';
+          this.movePlayerToRoleSpot(suer, 'plaintiff');
+        }
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: suer
+            ? `Court is now in session! ${suer.name} is the Suer — choose who to sue.`
+            : 'Court is now in session!',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'player:move': {
+        if (player.eliminatedUntil > Date.now()) return;
+        player.yaw = Number.isFinite(msg.yaw) ? msg.yaw : player.yaw;
+        player.isMoving = false;
+        player.isSprinting = false;
+        player.vy = 0;
+
+        if (player.heldPropId) {
+          const prop = this.props.get(player.heldPropId);
+          if (prop && prop.heldById === player.id) {
+            prop.x = player.x + Math.sin(player.yaw) * 0.62;
+            prop.y = player.y + 1.25;
+            prop.z = player.z + Math.cos(player.yaw) * 0.62;
+            prop.vx = prop.vy = prop.vz = 0;
+          }
+        }
+
+        this.transport.broadcastExcept(senderId, {
+          type: 'player:moved',
+          id: player.id,
+          x: player.x,
+          y: player.y,
+          z: player.z,
+          yaw: player.yaw,
+          vy: 0,
+          isMoving: false,
+          isSprinting: false,
+        });
+        return;
+      }
+
+      case 'player:role':
+        this.changePlayerRole(player, msg.role, msg.witnessSide);
+        return;
+
+      case 'player:sit': {
+        // Players stay fixed at their role location; ignore manual walking/unseating.
+        return;
+      }
+
+      case 'player:speech': {
+        const text = sanitizeText(msg.text, 180);
+        if (!text) return;
+        if (player.mutedByJudge && player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'The Judge has silenced your speaking permission.' });
+          return;
+        }
+        player.lastSpeechText = text;
+        player.lastSpeechUntil = Date.now() + 5500;
+        this.transport.broadcast({ type: 'player:updated', player });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: player.name,
+          senderRole: player.role,
+          text,
+          kind: 'speech',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      case 'player:voiceState': {
+        player.isSpeaking = Boolean(msg.isSpeaking) && !player.mutedByJudge;
+        player.speechLevel = clamp(Number(msg.speechLevel) || 0, 0, 1);
+        this.transport.broadcast({ type: 'player:updated', player });
+        return;
+      }
+
+      case 'lawsuit:file': {
+        if (this.players.size < 3) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: `Need at least 3 players in court to start a lawsuit (${this.players.size}/3).`,
+          });
+          return;
+        }
+        if (!this.lobbyStarted) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: 'Wait for the host to start the court before filing a lawsuit.',
+          });
+          return;
+        }
+        if (this.activeLawsuit) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: 'Finish the current trial before choosing the next lawsuit.',
+          });
+          return;
+        }
+        if (this.suerId && this.suerId !== player.id) {
+          const suer = this.players.get(this.suerId);
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: `Only ${suer?.name ?? 'the Suer'} can choose the lawsuit right now.`,
+          });
+          return;
+        }
+        const accusation = sanitizeText(msg.accusation, 200);
+        if (!accusation) return;
+        const defendant = this.players.get(msg.defendantId);
+        if (!defendant || defendant.id === player.id || defendant.id === this.judgeId) return;
+        const lawsuit: LawsuitState = {
+          id: makeId('case'),
+          caseNumber: this.nextCaseNumber++,
+          plaintiffId: player.id,
+          plaintiffName: player.name,
+          defendantId: defendant.id,
+          defendantName: defendant.name,
+          accusation,
+          status: 'active',
+          verdict: null,
+          calledWitnessId: null,
+          evidence: [],
+          testimonies: [],
+          createdAt: Date.now(),
+          concludedAt: null,
+        };
+        this.activeLawsuit = lawsuit;
+        this.suerId = player.id;
+        this.assignLawsuitRoles(lawsuit);
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: `Case #${lawsuit.caseNumber} filed: ${lawsuit.plaintiffName} vs ${lawsuit.defendantName} — "${lawsuit.accusation}"`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'lawsuit:activateNext': {
+        if (player.id !== this.judgeId && player.id !== this.hostId) return;
+        this.promoteNextLawsuit();
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'lawsuit:close': {
+        if (player.id !== this.judgeId && player.id !== this.hostId) return;
+        if (!this.activeLawsuit) return;
+        this.activeLawsuit = null;
+        this.objections = [];
+        this.promoteNextLawsuit();
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'evidence:submit': {
+        if (!this.activeLawsuit) return;
+        const title = sanitizeText(msg.title, 60);
+        if (!title) return;
+        const description = sanitizeText(msg.description, 180) || 'No further explanation provided.';
+        const validKinds: EvidencePropKind[] = [
+          'sandwich', 'briefcase', 'mug', 'folder', 'book', 'stamp', 'shoe', 'pitcher',
+        ];
+        const kind: EvidencePropKind = validKinds.includes(msg.propKind) ? msg.propKind : 'folder';
+        const propId = makeId('evp');
+        const spawnX = (Math.random() - 0.5) * 2.1;
+        const spawnZ = -2.75 + (Math.random() - 0.5) * 1.1;
+        const evProp: PhysicsPropState = {
+          id: propId,
+          kind,
+          label: title,
+          x: spawnX,
+          y: 2.2,
+          z: spawnZ,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          qw: 1,
+          vx: (Math.random() - 0.5) * 1.2,
+          vy: 1.5,
+          vz: (Math.random() - 0.5) * 1.2,
+          avx: (Math.random() - 0.5) * 3,
+          avy: (Math.random() - 0.5) * 3,
+          avz: (Math.random() - 0.5) * 3,
+          heldById: null,
+          knockedOver: false,
+          mass: 0.7,
+          radius: 0.17,
+          halfHeight: 0.12,
+          homeX: spawnX,
+          homeY: 0.25,
+          homeZ: spawnZ,
+          canPickUp: true,
+          canKnock: true,
+        };
+        this.props.set(propId, evProp);
+        this.transport.broadcast({ type: 'prop:spawned', prop: evProp });
+
+        const item: EvidenceItem = {
+          id: makeId('ev'),
+          lawsuitId: this.activeLawsuit.id,
+          submittedById: player.id,
+          submittedByName: player.name,
+          title,
+          description,
+          propKind: kind,
+          status: 'pending',
+          propId,
+          createdAt: Date.now(),
+        };
+        this.activeLawsuit.evidence.unshift(item);
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: player.name,
+          senderRole: player.role,
+          text: `Submitted evidence: "${title}"`,
+          kind: 'evidence',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'evidence:review': {
+        if (player.id !== this.judgeId || !this.activeLawsuit) return;
+        const ev = this.activeLawsuit.evidence.find((e) => e.id === msg.evidenceId);
+        if (!ev) return;
+        ev.status = msg.status === 'accepted' ? 'accepted' : 'rejected';
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'objection:shout': {
+        if (player.eliminatedUntil > Date.now()) return;
+        const reason = sanitizeText(msg.reason, 120) || 'That seems deeply suspicious!';
+        const obj: ObjectionEvent = {
+          id: makeId('obj'),
+          playerId: player.id,
+          playerName: player.name,
+          playerRole: player.role,
+          reason,
+          status: 'pending',
+          createdAt: Date.now(),
+        };
+        this.objections.unshift(obj);
+        if (this.objections.length > 16) this.objections.pop();
+        player.lastSpeechText = `OBJECTION! ${reason}`;
+        player.lastSpeechUntil = Date.now() + 4500;
+        this.transport.broadcast({ type: 'player:updated', player });
+        this.transport.broadcast({ type: 'effect:objection', objection: obj });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: player.name,
+          senderRole: player.role,
+          text: `OBJECTION: ${reason}`,
+          kind: 'objection',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'objection:rule': {
+        if (player.id !== this.judgeId) return;
+        const obj = this.objections.find((o) => o.id === msg.objectionId);
+        if (!obj) return;
+        obj.status = msg.status === 'sustained' ? 'sustained' : 'overruled';
+        this.transport.broadcast({ type: 'effect:gavel', judgeId: player.id, intensity: 'normal' });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'witness:call': {
+        const witness = this.players.get(msg.witnessId);
+        if (!witness) return;
+        if (witness.id !== this.judgeId && witness.role !== 'plaintiff' && witness.role !== 'defendant') {
+          witness.role = 'witness';
+        }
+        const standSeat = COURTROOM_SEATS.find((s) => s.id === 'witness_stand')!;
+        for (const p of this.players.values()) {
+          if (p.seatedSeatId === 'witness_stand' && p.id !== witness.id) {
+            p.seatedSeatId = null;
+            this.movePlayerToRoleSpot(p, 'witness');
+          }
+        }
+        witness.seatedSeatId = standSeat.id;
+        witness.x = standSeat.x;
+        witness.y = standSeat.y;
+        witness.z = standSeat.z;
+        witness.yaw = standSeat.yaw;
+        if (this.activeLawsuit) this.activeLawsuit.calledWitnessId = witness.id;
+        this.transport.broadcast({ type: 'player:updated', player: witness });
+        this.transport.broadcast({
+          type: 'effect:witnessCalled',
+          witnessId: witness.id,
+          witnessName: witness.name,
+          x: standSeat.x,
+          y: standSeat.y,
+          z: standSeat.z,
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'witness:testify': {
+        const text = sanitizeText(msg.text, 220);
+        if (!text) return;
+        if (msg.side) player.witnessSide = msg.side;
+        player.lastSpeechText = text;
+        player.lastSpeechUntil = Date.now() + 6500;
+        if (this.activeLawsuit) {
+          this.activeLawsuit.testimonies.unshift({
+            id: makeId('test'),
+            witnessId: player.id,
+            witnessName: player.name,
+            side: player.witnessSide,
+            text,
+            createdAt: Date.now(),
+          });
+        }
+        this.transport.broadcast({ type: 'player:updated', player });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `${player.name} (Witness)`,
+          senderRole: 'witness',
+          text,
+          kind: 'speech',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:gavel': {
+        this.transport.broadcast({
+          type: 'effect:gavel',
+          judgeId: player.id,
+          intensity: msg.intensity === 'heavy' ? 'heavy' : 'normal',
+        });
+        return;
+      }
+
+      case 'judge:orderLock': {
+        if (player.id !== this.judgeId) return;
+        this.orderLockActive = Boolean(msg.active);
+        this.transport.broadcast({ type: 'effect:gavel', judgeId: player.id, intensity: 'heavy' });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:mutePlayer': {
+        if (player.id !== this.judgeId) return;
+        const target = this.players.get(msg.targetId);
+        if (!target || target.id === this.judgeId) return;
+        target.mutedByJudge = Boolean(msg.muted);
+        if (target.mutedByJudge) target.isSpeaking = false;
+        this.transport.broadcast({ type: 'player:updated', player: target });
+        return;
+      }
+
+      case 'judge:transfer': {
+        if (player.id !== this.judgeId) return;
+        const target = this.players.get(msg.targetId);
+        if (!target || target.id === player.id) return;
+        player.role = 'spectator';
+        player.seatedSeatId = null;
+        target.role = 'judge';
+        this.judgeId = target.id;
+        this.movePlayerToRoleSpot(player, 'spectator');
+        this.movePlayerToRoleSpot(target, 'judge');
+        if (this.suerId === target.id) {
+          const nextSuer = this.pickNextSuer();
+          this.suerId = nextSuer?.id ?? null;
+          if (nextSuer) {
+            nextSuer.role = 'plaintiff';
+            this.movePlayerToRoleSpot(nextSuer, 'plaintiff');
+          }
+        }
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:clearBlood':
+        if (player.id !== this.judgeId && player.id !== this.hostId) return;
+        this.transport.broadcast({ type: 'effect:clearBlood' });
+        return;
+
+      case 'judge:verdict': {
+        if (!this.lobbyStarted || this.players.size < 3) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: `Need at least 3 players and started court to declare a verdict (${this.players.size}/3).`,
+          });
+          return;
+        }
+        if (player.id !== this.judgeId || !this.activeLawsuit) return;
+        const lawsuit = this.activeLawsuit;
+        const defendant = this.players.get(lawsuit.defendantId);
+        const plaintiff = this.players.get(lawsuit.plaintiffId);
+        const verdict: 'guilty' | 'not_guilty' = msg.verdict === 'guilty' ? 'guilty' : 'not_guilty';
+        lawsuit.verdict = verdict;
+        lawsuit.status = 'concluded';
+        lawsuit.concludedAt = Date.now();
+        const defendantPos = defendant
+          ? { x: defendant.x, y: defendant.y + 1.0, z: defendant.z }
+          : { x: 3.15, y: 1.0, z: -1.45 };
+
+        let eliminatedUntil = 0;
+        if (verdict === 'guilty') {
+          if (defendant) {
+            eliminatedUntil = Date.now() + 4500;
+            defendant.eliminatedUntil = eliminatedUntil;
+            defendant.seatedSeatId = null;
+            defendant.losses += 1;
+            defendant.guiltyCount += 1;
+            if (defendant.heldPropId) {
+              const held = this.props.get(defendant.heldPropId);
+              if (held) held.heldById = null;
+              defendant.heldPropId = null;
+            }
+            this.transport.broadcast({ type: 'player:updated', player: defendant });
+          }
+          if (plaintiff) {
+            plaintiff.wins += 1;
+            this.transport.broadcast({ type: 'player:updated', player: plaintiff });
+          }
+          for (const prop of this.props.values()) {
+            if (prop.heldById) continue;
+            const dx = prop.x - defendantPos.x;
+            const dz = prop.z - defendantPos.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist < 6.5) {
+              const strength = (1 - dist / 6.5) * 9.5;
+              const inv = dist > 0.05 ? 1 / dist : 1;
+              prop.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
+              prop.vy += 3.5 + strength * 0.55;
+              prop.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
+              prop.avx += (Math.random() - 0.5) * 9;
+              prop.avz += (Math.random() - 0.5) * 9;
+              if (prop.canKnock) prop.knockedOver = true;
+            }
+          }
+          this.transport.broadcast({
+            type: 'effect:paperBurst',
+            x: defendantPos.x,
+            y: defendantPos.y + 0.5,
+            z: defendantPos.z,
+          });
+        } else {
+          if (defendant) {
+            defendant.wins += 1;
+            this.transport.broadcast({ type: 'player:updated', player: defendant });
+          }
+          if (plaintiff) {
+            plaintiff.losses += 1;
+            this.transport.broadcast({ type: 'player:updated', player: plaintiff });
+          }
+        }
+
+        const record: VerdictRecord = {
+          id: makeId('vrd'),
+          caseNumber: lawsuit.caseNumber,
+          plaintiffName: lawsuit.plaintiffName,
+          defendantName: lawsuit.defendantName,
+          accusation: lawsuit.accusation,
+          verdict,
+          judgeName: player.name,
+          timestamp: Date.now(),
+        };
+        this.pastVerdicts.unshift(record);
+        if (this.pastVerdicts.length > 30) this.pastVerdicts.pop();
+        this.transport.broadcast({
+          type: 'effect:verdict',
+          record,
+          defendantId: lawsuit.defendantId,
+          defendantPos,
+          eliminatedUntil,
+        });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text:
+            verdict === 'guilty'
+              ? `GUILTY! ${lawsuit.defendantName} has been exploded out of court.`
+              : `NOT GUILTY! ${lawsuit.defendantName} walks free.`,
+          kind: 'verdict',
+          timestamp: Date.now(),
+        });
+        const prevPlaintiffId = lawsuit.plaintiffId;
+        this.activeLawsuit = null;
+        this.objections = [];
+        if (defendant && defendant.id !== this.judgeId && defendant.eliminatedUntil <= Date.now()) {
+          defendant.role = 'spectator';
+          this.movePlayerToRoleSpot(defendant, 'spectator');
+        }
+        if (plaintiff && plaintiff.id !== this.judgeId) {
+          plaintiff.role = 'spectator';
+          this.movePlayerToRoleSpot(plaintiff, 'spectator');
+        }
+        const nextSuer = this.pickNextSuer(prevPlaintiffId);
+        if (nextSuer) {
+          this.suerId = nextSuer.id;
+          nextSuer.role = 'plaintiff';
+          this.movePlayerToRoleSpot(nextSuer, 'plaintiff');
+          this.pushFeed({
+            id: makeId('msg'),
+            senderName: 'Court Clerk',
+            senderRole: 'system',
+            text: `Next up: ${nextSuer.name} is now the Suer — choose the next lawsuit.`,
+            kind: 'system',
+            timestamp: Date.now(),
+          });
+        }
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'player:reenter': {
+        player.eliminatedUntil = 0;
+        this.movePlayerToRoleSpot(player, player.role);
+        return;
+      }
+
+      case 'prop:pickup': {
+        const prop = this.props.get(msg.propId);
+        if (!prop || !prop.canPickUp || prop.kind === 'gavel' || (prop.heldById && prop.heldById !== player.id)) return;
+        if (player.heldPropId && player.heldPropId !== prop.id) {
+          const prev = this.props.get(player.heldPropId);
+          if (prev) prev.heldById = null;
+        }
+        prop.heldById = player.id;
+        prop.knockedOver = false;
+        prop.vx = prop.vy = prop.vz = 0;
+        player.heldPropId = prop.id;
+        this.transport.broadcast({ type: 'player:updated', player });
+        return;
+      }
+
+      case 'prop:drop': {
+        if (!player.heldPropId) return;
+        const prop = this.props.get(player.heldPropId);
+        if (prop) {
+          prop.heldById = null;
+          prop.vx = Math.sin(player.yaw) * 1.2;
+          prop.vy = 0.5;
+          prop.vz = Math.cos(player.yaw) * 1.2;
+        }
+        player.heldPropId = null;
+        this.transport.broadcast({ type: 'player:updated', player });
+        return;
+      }
+
+      case 'prop:throw': {
+        if (!player.heldPropId) return;
+        const prop = this.props.get(player.heldPropId);
+        if (!prop) {
+          player.heldPropId = null;
+          return;
+        }
+        const dx = Number.isFinite(msg.dirX) ? msg.dirX : Math.sin(player.yaw);
+        const dy = Number.isFinite(msg.dirY) ? msg.dirY : 0.25;
+        const dz = Number.isFinite(msg.dirZ) ? msg.dirZ : Math.cos(player.yaw);
+        const len = Math.hypot(dx, dy, dz) || 1;
+        const power = clamp(
+          Number(msg.power) || (prop.kind === 'tomato' || prop.kind === 'dynamite' ? 15.8 : 11.5),
+          4,
+          20
+        );
+        prop.heldById = null;
+        prop.thrownAt = Date.now();
+        prop.thrownById = player.id;
+        prop.x = player.x + (dx / len) * 0.72;
+        prop.y = player.y + (player.seatedSeatId ? 1.45 : 1.58);
+        prop.z = player.z + (dz / len) * 0.72;
+        prop.vx = (dx / len) * power;
+        prop.vy = (dy / len) * power + 2.3;
+        prop.vz = (dz / len) * power;
+        prop.avx = (Math.random() - 0.5) * 10;
+        prop.avy = (Math.random() - 0.5) * 6;
+        prop.avz = (Math.random() - 0.5) * 10;
+        if (prop.kind === 'paper_stack') {
+          this.transport.broadcast({ type: 'effect:paperBurst', x: prop.x, y: prop.y, z: prop.z });
+        }
+        player.heldPropId = null;
+        this.transport.broadcast({ type: 'player:updated', player });
+        return;
+      }
+
+      case 'item:equip': {
+        if (player.eliminatedUntil > Date.now()) return;
+        const kind = msg.kind === 'dynamite' ? 'dynamite' : 'tomato';
+        const now = Date.now();
+        if (kind === 'dynamite') {
+          if (player.dynamiteCooldownUntil > now) {
+            const secs = Math.ceil((player.dynamiteCooldownUntil - now) / 1000);
+            const m = Math.floor(secs / 60);
+            const s = secs % 60;
+            this.transport.sendTo(senderId, {
+              type: 'error',
+              message: `Dynamite on cooldown — ${m}:${String(s).padStart(2, '0')} left.`,
+            });
+            return;
+          }
+          player.dynamiteCooldownUntil = now + 120_000;
+        }
+        if (player.heldPropId) {
+          const prev = this.props.get(player.heldPropId);
+          if (prev) {
+            if (prev.kind === 'tomato' || prev.kind === 'dynamite') {
+              this.props.delete(prev.id);
+              this.transport.broadcast({ type: 'prop:removed', propId: prev.id });
+            } else {
+              prev.heldById = null;
+            }
+          }
+          player.heldPropId = null;
+        }
+        const propId = makeId(kind === 'dynamite' ? 'dyn' : 'tom');
+        const prop: PhysicsPropState = {
+          id: propId,
+          kind,
+          label: kind === 'dynamite' ? 'Dynamite Bundle' : 'Fresh Tomato',
+          x: player.x + Math.sin(player.yaw) * 0.62,
+          y: player.y + (player.seatedSeatId ? 1.32 : 1.48),
+          z: player.z + Math.cos(player.yaw) * 0.62,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          qw: 1,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          avx: 0,
+          avy: 0,
+          avz: 0,
+          heldById: player.id,
+          knockedOver: false,
+          mass: kind === 'dynamite' ? 1.1 : 0.25,
+          radius: kind === 'dynamite' ? 0.14 : 0.11,
+          halfHeight: kind === 'dynamite' ? 0.14 : 0.1,
+          homeX: player.x,
+          homeY: player.y + 1.2,
+          homeZ: player.z,
+          canPickUp: true,
+          canKnock: false,
+          thrownAt: 0,
+          thrownById: null,
+        };
+        this.props.set(propId, prop);
+        player.heldPropId = propId;
+        this.transport.broadcast({ type: 'prop:spawned', prop });
+        this.transport.broadcast({ type: 'player:updated', player });
+        return;
+      }
+
+      case 'prop:knock': {
+        const prop = this.props.get(msg.propId);
+        if (!prop || !prop.canKnock || prop.heldById) return;
+        const dx = Number.isFinite(msg.dirX) ? msg.dirX : Math.sin(player.yaw);
+        const dz = Number.isFinite(msg.dirZ) ? msg.dirZ : Math.cos(player.yaw);
+        const len = Math.hypot(dx, dz) || 1;
+        const power = clamp(Number(msg.power) || 6.8, 2, 13);
+        prop.vx += (dx / len) * (power / Math.max(0.6, prop.mass * 0.55));
+        prop.vy += 3.2;
+        prop.vz += (dz / len) * (power / Math.max(0.6, prop.mass * 0.55));
+        prop.avx += (dz / len) * 6.5;
+        prop.avz -= (dx / len) * 6.5;
+        prop.knockedOver = true;
+        if (prop.kind === 'paper_stack') {
+          this.transport.broadcast({ type: 'effect:paperBurst', x: prop.x, y: prop.y + 0.35, z: prop.z });
+        }
+        return;
+      }
+
+      case 'prop:resetAll': {
+        for (const p of this.players.values()) p.heldPropId = null;
+        this.props = createInitialCourtProps();
+        this.transport.broadcast({ type: 'props:full', props: Array.from(this.props.values()) });
+        return;
+      }
+
+      case 'rtc:offer':
+        this.transport.sendTo(msg.targetId, { type: 'rtc:offer', fromId: senderId, sdp: msg.sdp });
+        return;
+      case 'rtc:answer':
+        this.transport.sendTo(msg.targetId, { type: 'rtc:answer', fromId: senderId, sdp: msg.sdp });
+        return;
+      case 'rtc:ice':
+        this.transport.sendTo(msg.targetId, { type: 'rtc:ice', fromId: senderId, candidate: msg.candidate });
+        return;
+    }
+  }
+
+  private changePlayerRole(player: PlayerState, newRole: CourtRole, witnessSide?: WitnessSide): void {
+    if (newRole === 'judge') {
+      if (this.judgeId && this.judgeId !== player.id) return;
+      this.judgeId = player.id;
+    } else if (this.judgeId === player.id) {
+      const replacement = Array.from(this.players.values()).find((p) => p.id !== player.id);
+      if (replacement) {
+        replacement.role = 'judge';
+        this.judgeId = replacement.id;
+        this.transport.broadcast({ type: 'player:updated', player: replacement });
+      } else {
+        this.judgeId = null;
+      }
+    }
+    player.role = newRole;
+    if (witnessSide) player.witnessSide = witnessSide;
+    this.movePlayerToRoleSpot(player, newRole);
+    this.broadcastSnapshot();
+  }
+
+  private movePlayerToRoleSpot(player: PlayerState, role: CourtRole): void {
+    const placement = resolveRolePlacement(role, player.id, this.players.values());
+    player.seatedSeatId = placement.seatId;
+    player.x = placement.x;
+    player.y = placement.y;
+    player.z = placement.z;
+    player.yaw = placement.yaw;
+    player.isMoving = false;
+    player.isSprinting = false;
+    player.vy = 0;
+    this.transport.broadcast({ type: 'player:updated', player });
+  }
+
+  private pickNextSuer(excludeId?: string): PlayerState | null {
+    const candidates = Array.from(this.players.values()).filter((p) => p.id !== this.judgeId);
+    if (candidates.length === 0) return null;
+    if (!excludeId) return candidates[0];
+    const idx = candidates.findIndex((p) => p.id === excludeId);
+    return candidates[(idx + 1) % candidates.length];
+  }
+
+  private assignLawsuitRoles(lawsuit: LawsuitState): void {
+    const p = this.players.get(lawsuit.plaintiffId);
+    const d = this.players.get(lawsuit.defendantId);
+    if (p && p.id !== this.judgeId) {
+      p.role = 'plaintiff';
+      this.movePlayerToRoleSpot(p, 'plaintiff');
+    }
+    if (d && d.id !== this.judgeId) {
+      for (const other of this.players.values()) {
+        if (other.id !== d.id && other.seatedSeatId === 'defendant_seat_0') {
+          other.seatedSeatId = null;
+          this.movePlayerToRoleSpot(other, other.role);
+        }
+      }
+      d.role = 'defendant';
+      this.movePlayerToRoleSpot(d, 'defendant');
+    }
+  }
+
+  private promoteNextLawsuit(): void {
+    if (this.activeLawsuit || this.lawsuitQueue.length === 0) return;
+    const next = this.lawsuitQueue.shift()!;
+    next.status = 'active';
+    this.activeLawsuit = next;
+    this.assignLawsuitRoles(next);
+  }
+
+  private pushFeed(item: ChatFeedItem): void {
+    this.feed.unshift(item);
+    if (this.feed.length > 60) this.feed.pop();
+    this.transport.broadcast({ type: 'feed:item', item });
+  }
+
+  private buildSnapshot(): RoomSnapshot {
+    return {
+      roomCode: this.roomCode,
+      roomName: this.roomName,
+      hostId: this.hostId,
+      judgeId: this.judgeId,
+      lobbyStarted: this.lobbyStarted,
+      suerId: this.suerId,
+      orderLockActive: this.orderLockActive,
+      players: Array.from(this.players.values()),
+      activeLawsuit: this.activeLawsuit,
+      lawsuitQueue: this.lawsuitQueue,
+      pastVerdicts: this.pastVerdicts,
+      objections: this.objections,
+      props: Array.from(this.props.values()),
+      feed: this.feed,
+      serverTime: Date.now(),
+    };
+  }
+
+  private broadcastSnapshot(): void {
+    this.transport.broadcast({ type: 'snapshot', snapshot: this.buildSnapshot() });
+  }
+
+  private tick(): void {
+    const now = Date.now();
+    const dt = Math.min(0.08, (now - this.lastTick) / 1000);
+    this.lastTick = now;
+    this.tickCounter++;
+
+    for (const player of this.players.values()) {
+      if (player.eliminatedUntil > 0 && now >= player.eliminatedUntil) {
+        player.eliminatedUntil = 0;
+        this.movePlayerToRoleSpot(player, player.role);
+      }
+      if (player.isRagdoll && now >= player.ragdollUntil) {
+        player.isRagdoll = false;
+        this.transport.broadcast({ type: 'player:updated', player });
+      }
+    }
+
+    let anyMoved = false;
+    for (const prop of this.props.values()) {
+      if (prop.heldById) continue;
+      const speedSq = prop.vx * prop.vx + prop.vy * prop.vy + prop.vz * prop.vz;
+      const floorY = this.getFloorHeightAt(prop.x, prop.z) + prop.halfHeight;
+      if (speedSq > 0.0008 || prop.y > floorY + 0.008 || Math.abs(prop.avx) + Math.abs(prop.avy) + Math.abs(prop.avz) > 0.02) {
+        anyMoved = true;
+        prop.vy += GRAVITY * dt;
+        prop.x += prop.vx * dt;
+        prop.y += prop.vy * dt;
+        prop.z += prop.vz * dt;
+        integrateAngularVelocity(prop, dt);
+
+        const deskY = this.getSurfaceHeightAt(prop.x, prop.z, prop.y);
+        const targetY = Math.max(floorY, deskY + prop.halfHeight);
+        let hitSurface = false;
+        let hitNx = 0;
+        let hitNy = 1;
+        let hitNz = 0;
+        if (prop.y <= targetY) {
+          prop.y = targetY;
+          hitSurface = true;
+          prop.vy = Math.abs(prop.vy) > 1.2 ? -prop.vy * 0.34 : 0;
+          prop.vx *= 0.84;
+          prop.vz *= 0.84;
+          prop.avx *= 0.78;
+          prop.avy *= 0.78;
+          prop.avz *= 0.78;
+        }
+        if (prop.x < COURTROOM_BOUNDS.minX + prop.radius) {
+          prop.x = COURTROOM_BOUNDS.minX + prop.radius;
+          prop.vx = Math.abs(prop.vx) * 0.48;
+          hitSurface = true;
+          hitNx = 1; hitNy = 0; hitNz = 0;
+        } else if (prop.x > COURTROOM_BOUNDS.maxX - prop.radius) {
+          prop.x = COURTROOM_BOUNDS.maxX - prop.radius;
+          prop.vx = -Math.abs(prop.vx) * 0.48;
+          hitSurface = true;
+          hitNx = -1; hitNy = 0; hitNz = 0;
+        }
+        if (prop.z < COURTROOM_BOUNDS.minZ + prop.radius) {
+          prop.z = COURTROOM_BOUNDS.minZ + prop.radius;
+          prop.vz = Math.abs(prop.vz) * 0.48;
+          hitSurface = true;
+          hitNx = 0; hitNy = 0; hitNz = 1;
+        } else if (prop.z > COURTROOM_BOUNDS.maxZ - prop.radius) {
+          prop.z = COURTROOM_BOUNDS.maxZ - prop.radius;
+          prop.vz = -Math.abs(prop.vz) * 0.48;
+          hitSurface = true;
+          hitNx = 0; hitNy = 0; hitNz = -1;
+        }
+        const flightMs = prop.thrownAt ? now - prop.thrownAt : 0;
+        const isThrownConsumable =
+          (prop.kind === 'tomato' || prop.kind === 'dynamite') && Boolean(prop.thrownAt);
+        let hitPlayer: PlayerState | null = null;
+        if (speedSq > 16 || (isThrownConsumable && flightMs > 70)) {
+          for (const p of this.players.values()) {
+            if (p.eliminatedUntil > now) continue;
+            if (isThrownConsumable && p.id === prop.thrownById && flightMs < 320) continue;
+            if (Math.hypot(p.x - prop.x, p.z - prop.z) < prop.radius + 0.52 && Math.abs(p.y + 0.9 - prop.y) < 1.15) {
+              hitPlayer = p;
+              break;
+            }
+          }
+        }
+        if (isThrownConsumable && (hitSurface || hitPlayer) && flightMs > 65) {
+          if (prop.kind === 'tomato') {
+            this.props.delete(prop.id);
+            this.transport.broadcast({ type: 'prop:removed', propId: prop.id });
+            this.transport.broadcast({
+              type: 'effect:tomatoSplash',
+              x: prop.x,
+              y: prop.y,
+              z: prop.z,
+              nx: hitPlayer ? 0 : hitNx,
+              ny: hitPlayer ? 1 : hitNy,
+              nz: hitPlayer ? 0 : hitNz,
+            });
+            if (hitPlayer && !hitPlayer.isRagdoll) {
+              hitPlayer.isRagdoll = true;
+              hitPlayer.ragdollUntil = now + 750;
+              this.transport.broadcast({
+                type: 'player:ragdoll',
+                id: hitPlayer.id,
+                vx: 0,
+                vz: 0,
+                until: hitPlayer.ragdollUntil,
+              });
+              this.transport.broadcast({ type: 'player:updated', player: hitPlayer });
+            }
+            continue;
+          }
+          if (prop.kind === 'dynamite') {
+            const bx = prop.x;
+            const by = Math.max(0.15, prop.y);
+            const bz = prop.z;
+            this.props.delete(prop.id);
+            this.transport.broadcast({ type: 'prop:removed', propId: prop.id });
+            this.transport.broadcast({ type: 'effect:dynamiteExplosion', x: bx, y: by, z: bz });
+            this.transport.broadcast({ type: 'effect:paperBurst', x: bx, y: by + 0.7, z: bz });
+            for (const other of this.props.values()) {
+              if (other.heldById) continue;
+              const dx = other.x - bx;
+              const dz = other.z - bz;
+              const dist = Math.hypot(dx, dz);
+              if (dist < 8.5) {
+                const strength = (1 - dist / 8.5) * 14.5;
+                const inv = dist > 0.05 ? 1 / dist : 1;
+                other.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
+                other.vy += 4.2 + strength * 0.65;
+                other.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
+                other.avx += (Math.random() - 0.5) * 11;
+                other.avz += (Math.random() - 0.5) * 11;
+                if (other.canKnock) other.knockedOver = true;
+              }
+            }
+            for (const p of this.players.values()) {
+              if (p.eliminatedUntil > now) continue;
+              if (Math.hypot(p.x - bx, p.z - bz) < 5.5) {
+                p.isRagdoll = true;
+                p.ragdollUntil = now + 1300;
+                this.transport.broadcast({
+                  type: 'player:ragdoll',
+                  id: p.id,
+                  vx: 0,
+                  vz: 0,
+                  until: p.ragdollUntil,
+                });
+                this.transport.broadcast({ type: 'player:updated', player: p });
+              }
+            }
+            continue;
+          }
+        }
+        if (hitPlayer && !hitPlayer.isRagdoll && speedSq > 22) {
+          hitPlayer.isRagdoll = true;
+          hitPlayer.ragdollUntil = now + 1200;
+          hitPlayer.ragdollVx = 0;
+          hitPlayer.ragdollVz = 0;
+          prop.vx *= -0.35;
+          prop.vz *= -0.35;
+          this.transport.broadcast({
+            type: 'player:ragdoll',
+            id: hitPlayer.id,
+            vx: 0,
+            vz: 0,
+            until: hitPlayer.ragdollUntil,
+          });
+          this.transport.broadcast({ type: 'player:updated', player: hitPlayer });
+        }
+      }
+    }
+
+    if (anyMoved || this.tickCounter % 4 === 0) {
+      this.transport.broadcast({
+        type: 'props:tick',
+        props: Array.from(this.props.values()).map((p) => ({
+          id: p.id,
+          x: Number(p.x.toFixed(3)),
+          y: Number(p.y.toFixed(3)),
+          z: Number(p.z.toFixed(3)),
+          qx: Number(p.qx.toFixed(3)),
+          qy: Number(p.qy.toFixed(3)),
+          qz: Number(p.qz.toFixed(3)),
+          qw: Number(p.qw.toFixed(3)),
+          vx: Number(p.vx.toFixed(2)),
+          vy: Number(p.vy.toFixed(2)),
+          vz: Number(p.vz.toFixed(2)),
+          heldById: p.heldById,
+          knockedOver: p.knockedOver,
+        })),
+      });
+    }
+  }
+
+  private getFloorHeightAt(x: number, z: number): number {
+    if (z < -5.35 && Math.abs(x) < 2.95) return COURTROOM_BOUNDS.daisY;
+    if (z < -5.35 && x > -4.6 && x < -2.6) return COURTROOM_BOUNDS.witnessY;
+    return 0;
+  }
+
+  private getSurfaceHeightAt(x: number, z: number, currentY: number): number {
+    if (z > -7.0 && z < -6.15 && Math.abs(x) < 2.2 && currentY > 1.25) return 1.48;
+    if (z > -3.05 && z < -2.05 && x > -5.5 && x < -1.6 && currentY > 0.65) return 0.8;
+    if (z > -3.05 && z < -2.05 && x > 1.6 && x < 5.5 && currentY > 0.65) return 0.8;
+    return -1;
+  }
+}

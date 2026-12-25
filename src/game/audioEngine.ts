@@ -1,0 +1,407 @@
+/**
+ * Procedural Web Audio synthesizer for Chaotic Courtroom SFX.
+ * Features a real convolution reverb hall impulse response for loud, authentic courtroom gavel cracks.
+ */
+export class CourtroomAudio {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private reverbNode: ConvolverNode | null = null;
+  private reverbSend: GainNode | null = null;
+  private volume = 1.1;
+
+  public unlock(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx();
+
+      this.compressor = this.ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -4;
+      this.compressor.knee.value = 6;
+      this.compressor.ratio.value = 12;
+      this.compressor.attack.value = 0.001;
+      this.compressor.release.value = 0.09;
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.volume;
+
+      // Real courtroom hall convolution reverb impulse (1.15s bold hardwood hall)
+      this.reverbNode = this.ctx.createConvolver();
+      this.reverbNode.buffer = this.createHallImpulse(this.ctx, 1.15, 2.3);
+      this.reverbSend = this.ctx.createGain();
+      this.reverbSend.gain.value = 0.52;
+
+      this.masterGain.connect(this.compressor);
+      this.reverbSend.connect(this.reverbNode);
+      this.reverbNode.connect(this.compressor);
+      this.compressor.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  private createHallImpulse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {
+    const length = Math.floor(ctx.sampleRate * durationSec);
+    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        const env = Math.pow(1 - t, decay);
+        // Subtle early reflections mimicking wood courtroom walls
+        const early =
+          i === Math.floor(ctx.sampleRate * 0.022) || i === Math.floor(ctx.sampleRate * 0.048)
+            ? 0.65
+            : 0;
+        data[i] = ((Math.random() * 2 - 1) * env * 0.48) + early;
+      }
+    }
+    return impulse;
+  }
+
+  public getContext(): AudioContext | null {
+    return this.ctx;
+  }
+
+  public setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1.5, v));
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.volume;
+    }
+  }
+
+  /**
+   * DEAFENING, echoing layered hardwood gavel slam to silence a rowdy courtroom.
+   */
+  public playGavel(heavy = false): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const hitCount = heavy ? 3 : 2;
+
+    // Gentle soft-clipper waveshaper so the slam feels thunderous & physical
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const x = (i / 255) * 2 - 1;
+      curve[i] = Math.tanh(x * 2.8);
+    }
+    shaper.curve = curve;
+    shaper.connect(out);
+    shaper.connect(rev);
+
+    for (let i = 0; i < hitCount; i++) {
+      const t = ctx.currentTime + i * (heavy ? 0.155 : 0.18);
+      const gainScale = heavy ? 2.2 : 1.8;
+
+      // Layer 1: Violent wood-on-wood whip crack transient
+      this.playNoiseBurst(t, 0.042, 2900, 0.9, 1.9 * gainScale, true);
+      this.playNoiseBurst(t, 0.025, 4800, 1.1, 1.35 * gainScale, true);
+
+      // Layer 2: Resonant hardwood body crack (four sharp wood modes)
+      const modes = [
+        { freq: 360 + (Math.random() - 0.5) * 18, dur: 0.13, amp: 1.4 },
+        { freq: 980 + (Math.random() - 0.5) * 45, dur: 0.075, amp: 1.15 },
+        { freq: 1850 + (Math.random() - 0.5) * 90, dur: 0.045, amp: 0.85 },
+        { freq: 3100 + (Math.random() - 0.5) * 120, dur: 0.026, amp: 0.55 },
+      ];
+      for (const m of modes) {
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(m.freq, t);
+        osc.frequency.exponentialRampToValueAtTime(m.freq * 0.48, t + m.dur);
+        filter.type = 'bandpass';
+        filter.frequency.value = m.freq;
+        filter.Q.value = 2.6;
+        g.gain.setValueAtTime(m.amp * gainScale, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + m.dur + 0.04);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(shaper);
+        osc.start(t);
+        osc.stop(t + m.dur + 0.05);
+      }
+
+      // Layer 3: Huge wooden bench cabinet BOOM
+      const thump = ctx.createOscillator();
+      const thumpG = ctx.createGain();
+      thump.type = 'sine';
+      thump.frequency.setValueAtTime(210, t);
+      thump.frequency.exponentialRampToValueAtTime(38, t + 0.22);
+      thumpG.gain.setValueAtTime(1.85 * gainScale, t);
+      thumpG.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      thump.connect(thumpG);
+      thumpG.connect(shaper);
+      thump.start(t);
+      thump.stop(t + 0.27);
+
+      // Layer 4: Hall slapback crack
+      this.playNoiseBurst(t, 0.11, 950, 0.75, 1.45 * gainScale, true);
+    }
+  }
+
+  /**
+   * Loud tactile physical red desk button clack.
+   */
+  public playRedButtonClick(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+
+    // Mechanical spring snap down
+    this.playNoiseBurst(t, 0.025, 3200, 1.5, 0.95, true);
+    const body = ctx.createOscillator();
+    const g = ctx.createGain();
+    body.type = 'square';
+    body.frequency.setValueAtTime(220, t);
+    body.frequency.exponentialRampToValueAtTime(82, t + 0.07);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 920;
+    g.gain.setValueAtTime(0.55, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    body.connect(lp);
+    lp.connect(g);
+    g.connect(out);
+    g.connect(rev);
+    body.start(t);
+    body.stop(t + 0.1);
+
+    // Subtle deep buzzer undertone
+    const buzz = ctx.createOscillator();
+    const bg = ctx.createGain();
+    buzz.type = 'sawtooth';
+    buzz.frequency.setValueAtTime(118, t + 0.02);
+    bg.gain.setValueAtTime(0.18, t + 0.02);
+    bg.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+    const blp = ctx.createBiquadFilter();
+    blp.type = 'lowpass';
+    blp.frequency.value = 540;
+    buzz.connect(blp);
+    blp.connect(bg);
+    bg.connect(out);
+    buzz.start(t + 0.02);
+    buzz.stop(t + 0.24);
+  }
+
+  public playGuiltyExplosion(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+
+    this.playGavel(true);
+
+    const start = t + 0.16;
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(145, start);
+    sub.frequency.exponentialRampToValueAtTime(24, start + 1.15);
+    subGain.gain.setValueAtTime(1.4, start);
+    subGain.gain.exponentialRampToValueAtTime(0.001, start + 1.3);
+    sub.connect(subGain);
+    subGain.connect(out);
+    subGain.connect(rev);
+    sub.start(start);
+    sub.stop(start + 1.32);
+
+    this.playNoiseBurst(start, 1.05, 410, 0.7, 1.1, true);
+    this.playNoiseBurst(start + 0.04, 0.6, 1750, 0.8, 0.65, true);
+  }
+
+  public playNotGuiltyFanfare(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+    const notes = [261.63, 329.63, 392.0, 523.25];
+    notes.forEach((freq, i) => {
+      const start = t + i * 0.07;
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, start);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1900, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.24, start + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 1.0);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(out);
+      gain.connect(rev);
+      osc.start(start);
+      osc.stop(start + 1.05);
+    });
+  }
+
+  public playObjection(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+    [392, 587.33].forEach((freq) => {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, t);
+      osc.frequency.linearRampToValueAtTime(freq * 1.03, t + 0.12);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2400, t);
+      gain.gain.setValueAtTime(0.28, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(out);
+      gain.connect(rev);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+    this.playNoiseBurst(t, 0.08, 1200, 0.9, 0.32, true);
+  }
+
+  public playWoodClatter(intensity = 0.5): void {
+    const ctx = this.unlock();
+    const t = ctx.currentTime;
+    this.playNoiseBurst(t, 0.1, 720 + Math.random() * 280, 1.0, Math.min(0.85, intensity * 0.65), true);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(165 + Math.random() * 80, t);
+    osc.frequency.exponentialRampToValueAtTime(52, t + 0.1);
+    gain.gain.setValueAtTime(Math.min(0.65, intensity * 0.5), t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+    osc.connect(gain);
+    gain.connect(this.masterGain!);
+    osc.start(t);
+    osc.stop(t + 0.13);
+  }
+
+  public playPaperScatter(): void {
+    const ctx = this.unlock();
+    this.playNoiseBurst(ctx.currentTime, 0.28, 3200, 0.8, 0.3, false);
+    this.playNoiseBurst(ctx.currentTime + 0.08, 0.22, 4100, 0.8, 0.24, false);
+  }
+
+  /**
+   * Juicy wet tomato splat on impact.
+   */
+  public playTomatoSplat(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+
+    // Wet burst
+    this.playNoiseBurst(t, 0.16, 1350, 0.75, 1.05, true);
+    this.playNoiseBurst(t + 0.02, 0.11, 2400, 1.2, 0.65, false);
+
+    // Squishy descending pop
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(280 + Math.random() * 60, t);
+    osc.frequency.exponentialRampToValueAtTime(68, t + 0.13);
+    g.gain.setValueAtTime(0.75, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+    osc.connect(g);
+    g.connect(out);
+    g.connect(rev);
+    osc.start(t);
+    osc.stop(t + 0.17);
+  }
+
+  /**
+   * Massive realistic non-graphic dynamite blast with rolling hall rumble.
+   */
+  public playDynamiteExplosion(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+
+    // Soft-clipping drive for visceral realism
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const x = (i / 255) * 2 - 1;
+      curve[i] = Math.tanh(x * 3.1);
+    }
+    shaper.curve = curve;
+    shaper.connect(out);
+    shaper.connect(rev);
+
+    // Layer 1: Pressure crack transient
+    this.playNoiseBurst(t, 0.08, 3400, 0.5, 1.9, true);
+
+    // Layer 2: Deep sub-bass concussion boom
+    const sub = ctx.createOscillator();
+    const subG = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(160, t);
+    sub.frequency.exponentialRampToValueAtTime(22, t + 1.45);
+    subG.gain.setValueAtTime(2.3, t);
+    subG.gain.exponentialRampToValueAtTime(0.001, t + 1.6);
+    sub.connect(subG);
+    subG.connect(shaper);
+    sub.start(t);
+    sub.stop(t + 1.65);
+
+    // Layer 3: Rolling broadband debris roar
+    this.playNoiseBurst(t, 1.35, 360, 0.55, 1.85, true);
+    this.playNoiseBurst(t + 0.03, 0.9, 1150, 0.65, 1.25, true);
+    // Secondary clattering debris
+    this.playNoiseBurst(t + 0.28, 0.45, 2200, 0.9, 0.55, true);
+    this.playNoiseBurst(t + 0.52, 0.35, 1650, 1.0, 0.35, true);
+  }
+
+  private playNoiseBurst(
+    startTime: number,
+    duration: number,
+    cutoffHz: number,
+    q: number,
+    volume: number,
+    sendToReverb: boolean
+  ): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain) return;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * duration));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = cutoffHz;
+    filter.Q.value = q;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(volume, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    if (sendToReverb && this.reverbSend) gain.connect(this.reverbSend);
+    src.start(startTime);
+    src.stop(startTime + duration + 0.02);
+  }
+
+  public dispose(): void {
+    if (this.ctx) {
+      this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+}
