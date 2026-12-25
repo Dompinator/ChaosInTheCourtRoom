@@ -237,6 +237,81 @@ export function buildPropMesh(
       add(new THREE.SphereGeometry(0.055, 12, 12), dark, 0, 0.73, 0);
       break;
     }
+
+    case 'confetti_cannon': {
+      const barrelMat = new THREE.MeshStandardMaterial({ color: 0xb92238, roughness: 0.34, metalness: 0.18 });
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xe6b84d, roughness: 0.24, metalness: 0.88 });
+      const gripMat = new THREE.MeshStandardMaterial({ color: 0x211d1a, roughness: 0.72, metalness: 0.15 });
+      const darkMuzzle = new THREE.MeshStandardMaterial({ color: 0x110d0b, roughness: 0.9 });
+
+      // Main forward-pointing cannon tube along +Z
+      const barrel = add(new THREE.CylinderGeometry(0.072, 0.058, 0.48, 16), barrelMat, 0, 0.02, 0.02);
+      barrel.rotation.x = Math.PI / 2;
+
+      // Flared brass muzzle & bands
+      const muzzle = add(new THREE.CylinderGeometry(0.095, 0.072, 0.11, 16), goldMat, 0, 0.02, 0.29);
+      muzzle.rotation.x = Math.PI / 2;
+      const bore = add(new THREE.CylinderGeometry(0.068, 0.068, 0.02, 14), darkMuzzle, 0, 0.02, 0.34);
+      bore.rotation.x = Math.PI / 2;
+      const rearCap = add(new THREE.CylinderGeometry(0.062, 0.056, 0.06, 14), goldMat, 0, 0.02, -0.23);
+      rearCap.rotation.x = Math.PI / 2;
+      const midRing = add(new THREE.CylinderGeometry(0.069, 0.069, 0.036, 14), goldMat, 0, 0.02, 0.08);
+      midRing.rotation.x = Math.PI / 2;
+
+      // Pistol grip
+      const grip = add(new THREE.BoxGeometry(0.048, 0.16, 0.068), gripMat, 0, -0.09, -0.09);
+      grip.rotation.x = 0.22;
+
+      // Colorful foil chips peeking out of the muzzle
+      const chipColors = [0xff4b7d, 0x38bdf8, 0xfacc15, 0x4ade80, 0xc084fc];
+      chipColors.forEach((col, i) => {
+        const chipMat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.22, metalness: 0.4 });
+        const a = (i / chipColors.length) * Math.PI * 2;
+        const chip = add(
+          new THREE.BoxGeometry(0.026, 0.026, 0.008),
+          chipMat,
+          Math.cos(a) * 0.028,
+          0.02 + Math.sin(a) * 0.028,
+          0.345
+        );
+        chip.rotation.set(a * 0.5, a, a * 0.7);
+      });
+      break;
+    }
+
+    case 'megaphone': {
+      const hornMat = new THREE.MeshStandardMaterial({ color: 0xf4efe6, roughness: 0.28, metalness: 0.14 });
+      const redMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.34, metalness: 0.18 });
+      const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9a84e, roughness: 0.25, metalness: 0.85 });
+      const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e1b18, roughness: 0.76, metalness: 0.2 });
+
+      // Main flared bullhorn cone pointing along +Z (mouth cup at -Z)
+      const cone = add(new THREE.CylinderGeometry(0.145, 0.052, 0.36, 20, 1, true), hornMat, 0, 0.02, 0.05);
+      cone.rotation.x = Math.PI / 2;
+      const innerDark = add(new THREE.CylinderGeometry(0.138, 0.048, 0.34, 18, 1, true), darkMat, 0, 0.02, 0.055);
+      innerDark.rotation.x = Math.PI / 2;
+
+      // Red front lip & brass collar
+      const frontRim = add(new THREE.TorusGeometry(0.145, 0.015, 10, 24), redMat, 0, 0.02, 0.23);
+      frontRim.rotation.z = 0;
+      const rearBody = add(new THREE.CylinderGeometry(0.056, 0.048, 0.14, 16), redMat, 0, 0.02, -0.17);
+      rearBody.rotation.x = Math.PI / 2;
+      const brassBand = add(new THREE.CylinderGeometry(0.064, 0.064, 0.032, 16), brassMat, 0, 0.02, -0.1);
+      brassBand.rotation.x = Math.PI / 2;
+
+      // Rubber mouthpiece cup & grille
+      const mouthCup = add(new THREE.CylinderGeometry(0.048, 0.036, 0.055, 16), darkMat, 0, 0.02, -0.255);
+      mouthCup.rotation.x = Math.PI / 2;
+      // Central speaker phase cone inside the horn
+      const phaseCone = add(new THREE.ConeGeometry(0.036, 0.09, 12), brassMat, 0, 0.02, 0.04);
+      phaseCone.rotation.x = Math.PI / 2;
+
+      // Pistol grip & side PA button
+      const grip = add(new THREE.BoxGeometry(0.042, 0.15, 0.062), darkMat, 0, -0.09, -0.12);
+      grip.rotation.x = 0.24;
+      add(new THREE.BoxGeometry(0.024, 0.032, 0.026), redMat, 0, -0.035, -0.08);
+      break;
+    }
   }
 
   return {

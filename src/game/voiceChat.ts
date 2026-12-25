@@ -280,16 +280,38 @@ export class VoiceChatManager {
     }
   }
 
-  public updatePeerPosition(peerId: string, x: number, y: number, z: number, mutedByJudge: boolean): void {
+  public updatePeerPosition(
+    peerId: string,
+    x: number,
+    y: number,
+    z: number,
+    mutedByJudge: boolean,
+    megaphoneActive = false
+  ): void {
     const entry = this.peers.get(peerId);
     if (!entry) return;
     if (entry.panner) {
       entry.panner.positionX.value = x;
       entry.panner.positionY.value = y + 1.5;
       entry.panner.positionZ.value = z;
+      if (megaphoneActive && !mutedByJudge) {
+        entry.panner.refDistance = 36;
+        entry.panner.maxDistance = 120;
+        entry.panner.rolloffFactor = 0.03;
+      } else {
+        entry.panner.refDistance = 1.5;
+        entry.panner.maxDistance = 18;
+        entry.panner.rolloffFactor = 1.95;
+      }
     }
     if (entry.gain) {
-      entry.gain.gain.value = mutedByJudge ? 0 : this.voiceVolume;
+      if (mutedByJudge) {
+        entry.gain.gain.value = 0;
+      } else if (megaphoneActive) {
+        entry.gain.gain.value = Math.min(3.6, Math.max(1.85, this.voiceVolume * 2.75));
+      } else {
+        entry.gain.gain.value = this.voiceVolume;
+      }
     }
   }
 

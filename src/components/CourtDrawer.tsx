@@ -551,7 +551,6 @@ export const CourtDrawer: React.FC<CourtDrawerProps> = ({
                     'lawyer_plaintiff',
                     'lawyer_defendant',
                     'witness',
-                    'spectator',
                     'judge',
                   ] as CourtRole[]
                 ).map((role) => {

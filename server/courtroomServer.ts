@@ -3,6 +3,7 @@ import type { WebSocket } from 'ws';
 import {
   COURTROOM_BOUNDS,
   COURTROOM_SEATS,
+  computeLieDetectorPlacement,
   resolveRolePlacement,
   type ChatFeedItem,
   type ClientMessage,
@@ -10,6 +11,7 @@ import {
   type EvidenceItem,
   type EvidencePropKind,
   type LawsuitState,
+  type LieDetectorState,
   type LobbySummary,
   type ObjectionEvent,
   type PhysicsPropKind,
@@ -61,6 +63,8 @@ interface RoomState {
   objections: ObjectionEvent[];
   props: Map<string, PhysicsPropState>;
   feed: ChatFeedItem[];
+  lieDetector: LieDetectorState | null;
+  lieDetectorPending: 'truth' | 'lie' | null;
 }
 
 function makeId(prefix = 'id'): string {
@@ -278,6 +282,8 @@ export class CourtroomServer {
       objections: [],
       props: createInitialProps(),
       feed: [],
+      lieDetector: null,
+      lieDetectorPending: null,
     };
     this.rooms.set(roomCode, room);
     return room;
@@ -331,14 +337,28 @@ export class CourtroomServer {
           return;
         }
         room.lobbyStarted = true;
-        // Choose initial Suer (prefer someone already set to plaintiff, else first non-judge)
-        const existingPlaintiff = Array.from(room.players.values()).find(
-          (p) => p.id !== room.judgeId && p.role === 'plaintiff'
-        );
-        const suer = existingPlaintiff ?? this.pickNextSuer(room);
+        // Pick a RANDOM player to be the Judge!
+        const allPlayers = Array.from(room.players.values());
+        const chosenJudge = allPlayers[Math.floor(Math.random() * allPlayers.length)];
+        if (chosenJudge) {
+          const oldJudge = room.judgeId ? room.players.get(room.judgeId) : null;
+          room.judgeId = chosenJudge.id;
+          if (oldJudge && oldJudge.id !== chosenJudge.id) {
+            const nonJudgeRole: CourtRole = this.pickNonSpectatorJoinRole(room);
+            oldJudge.role = nonJudgeRole;
+            oldJudge.canWalk = false;
+            this.movePlayerToRoleSpot(room, oldJudge, nonJudgeRole);
+          }
+          chosenJudge.role = 'judge';
+          chosenJudge.canWalk = false;
+          this.movePlayerToRoleSpot(room, chosenJudge, 'judge');
+        }
+        // Choose random non-judge Suer
+        const suer = this.pickNextSuer(room, undefined, true);
         if (suer) {
           room.suerId = suer.id;
           suer.role = 'plaintiff';
+          suer.canWalk = false;
           this.movePlayerToRoleSpot(room, suer, 'plaintiff');
         }
         this.pushFeed(room, {
@@ -346,7 +366,7 @@ export class CourtroomServer {
           senderName: 'Court Clerk',
           senderRole: 'system',
           text: suer
-            ? `Court is now in session! ${suer.name} is the Suer — choose who to sue.`
+            ? `Court is in session! Random Judge: ${chosenJudge?.name ?? 'Judge'}. ${suer.name} is the Suer!`
             : 'Court is now in session!',
           kind: 'system',
           timestamp: Date.now(),
@@ -355,13 +375,80 @@ export class CourtroomServer {
         return;
       }
 
+      case 'room:pickMidJoinRole': {
+        if (!room.lobbyStarted) return;
+        const choice = msg.role === 'judge' ? 'judge' : 'witness';
+        if (choice === 'judge') {
+          const prevJudge = room.judgeId ? room.players.get(room.judgeId) : null;
+          if (prevJudge && prevJudge.id !== player.id) {
+            prevJudge.role = 'witness';
+            prevJudge.canWalk = false;
+            this.movePlayerToRoleSpot(room, prevJudge, 'witness');
+          }
+          room.judgeId = player.id;
+          player.role = 'judge';
+          player.canWalk = false;
+          this.movePlayerToRoleSpot(room, player, 'judge');
+          if (room.suerId === player.id) {
+            const nextSuer = this.pickNextSuer(room);
+            room.suerId = nextSuer?.id ?? null;
+            if (nextSuer) {
+              nextSuer.role = 'plaintiff';
+              nextSuer.canWalk = false;
+              this.movePlayerToRoleSpot(room, nextSuer, 'plaintiff');
+            }
+          }
+          this.pushFeed(room, {
+            id: makeId('msg'),
+            senderName: 'Court Clerk',
+            senderRole: 'system',
+            text: `${player.name} joined mid-session and took the bench as Judge!`,
+            kind: 'system',
+            timestamp: Date.now(),
+          });
+        } else {
+          if (room.judgeId === player.id) {
+            const replacement = Array.from(room.players.values()).find((p) => p.id !== player.id);
+            if (replacement) {
+              replacement.role = 'judge';
+              replacement.canWalk = false;
+              room.judgeId = replacement.id;
+              this.movePlayerToRoleSpot(room, replacement, 'judge');
+            }
+          }
+          player.role = 'witness';
+          player.witnessSide = 'neutral';
+          player.canWalk = false;
+          this.movePlayerToRoleSpot(room, player, 'witness');
+          this.pushFeed(room, {
+            id: makeId('msg'),
+            senderName: 'Court Clerk',
+            senderRole: 'system',
+            text: `${player.name} joined mid-session as a Witness.`,
+            kind: 'system',
+            timestamp: Date.now(),
+          });
+        }
+        this.broadcastSnapshot(room);
+        return;
+      }
+
       case 'player:move': {
-        // Players cannot walk around — only rotate yaw to look around from their fixed seat/standing spot!
         if (player.eliminatedUntil > Date.now()) return;
         player.yaw = Number.isFinite(msg.yaw) ? msg.yaw : player.yaw;
-        player.isMoving = false;
-        player.isSprinting = false;
-        player.vy = 0;
+
+        if (player.canWalk && !player.isRagdoll) {
+          player.x = clamp(Number.isFinite(msg.x) ? msg.x : player.x, COURTROOM_BOUNDS.minX + 0.35, COURTROOM_BOUNDS.maxX - 0.35);
+          player.z = clamp(Number.isFinite(msg.z) ? msg.z : player.z, COURTROOM_BOUNDS.minZ + 0.35, COURTROOM_BOUNDS.maxZ - 0.35);
+          player.y = 0;
+          player.seatedSeatId = null;
+          player.isMoving = Boolean(msg.isMoving);
+          player.isSprinting = Boolean(msg.isSprinting);
+        } else {
+          player.isMoving = false;
+          player.isSprinting = false;
+          player.vy = 0;
+        }
 
         if (player.heldPropId) {
           const prop = room.props.get(player.heldPropId);
@@ -383,8 +470,8 @@ export class CourtroomServer {
           z: player.z,
           yaw: player.yaw,
           vy: 0,
-          isMoving: false,
-          isSprinting: false,
+          isMoving: player.isMoving,
+          isSprinting: player.isSprinting,
         });
         return;
       }
@@ -493,6 +580,13 @@ export class CourtroomServer {
         };
         room.activeLawsuit = lawsuit;
         room.suerId = player.id;
+        // Reset any previous free-roam walking when a brand-new lawsuit starts
+        for (const p of room.players.values()) {
+          if (p.canWalk) {
+            p.canWalk = false;
+            this.movePlayerToRoleSpot(room, p, p.role);
+          }
+        }
         this.assignLawsuitRoles(room, lawsuit);
         this.pushFeed(room, {
           id: makeId('msg'),
@@ -839,11 +933,11 @@ export class CourtroomServer {
         if (player.id !== room.judgeId) return;
         const target = room.players.get(msg.targetId);
         if (!target || target.id === player.id) return;
-        player.role = 'spectator';
+        player.role = 'witness';
         player.seatedSeatId = null;
         target.role = 'judge';
         room.judgeId = target.id;
-        this.movePlayerToRoleSpot(room, player, 'spectator');
+        this.movePlayerToRoleSpot(room, player, 'witness');
         this.movePlayerToRoleSpot(room, target, 'judge');
         if (room.suerId === target.id) {
           const nextSuer = this.pickNextSuer(room);
@@ -913,6 +1007,7 @@ export class CourtroomServer {
               if (held) held.heldById = null;
               defendant.heldPropId = null;
             }
+            defendant.megaphoneActive = false;
             this.broadcast(room, { type: 'player:updated', player: defendant });
           }
           if (plaintiff) {
@@ -938,13 +1033,16 @@ export class CourtroomServer {
           }
           this.broadcast(room, { type: 'effect:paperBurst', x: defendantPos.x, y: defendantPos.y + 0.5, z: defendantPos.z });
         } else {
-          // Defendant wins! Plaintiff receives a loss, defendant stays standing.
+          // Defendant wins! Stands up and can walk around freely while the Suer stays seated.
           if (defendant) {
             defendant.wins += 1;
+            defendant.canWalk = true;
+            defendant.seatedSeatId = null;
             this.broadcast(room, { type: 'player:updated', player: defendant });
           }
           if (plaintiff) {
             plaintiff.losses += 1;
+            plaintiff.canWalk = false;
             this.broadcast(room, { type: 'player:updated', player: plaintiff });
           }
         }
@@ -976,7 +1074,7 @@ export class CourtroomServer {
           text:
             verdict === 'guilty'
               ? `GUILTY! ${lawsuit.defendantName} has been exploded out of court.`
-              : `NOT GUILTY! ${lawsuit.defendantName} walks free. ${lawsuit.plaintiffName} takes the loss.`,
+              : `NOT GUILTY! ${lawsuit.defendantName} stands up and walks free! ${lawsuit.plaintiffName} stays seated.`,
           kind: 'verdict',
           timestamp: Date.now(),
         });
@@ -985,18 +1083,21 @@ export class CourtroomServer {
         const prevPlaintiffId = lawsuit.plaintiffId;
         room.activeLawsuit = null;
         room.objections = [];
-        if (defendant && defendant.id !== room.judgeId && defendant.eliminatedUntil <= Date.now()) {
-          defendant.role = 'spectator';
-          this.movePlayerToRoleSpot(room, defendant, 'spectator');
+        if (verdict === 'guilty' && defendant && defendant.id !== room.judgeId && defendant.eliminatedUntil <= Date.now()) {
+          defendant.role = 'witness';
+          defendant.canWalk = false;
+          this.movePlayerToRoleSpot(room, defendant, 'witness');
         }
         if (plaintiff && plaintiff.id !== room.judgeId) {
-          plaintiff.role = 'spectator';
-          this.movePlayerToRoleSpot(room, plaintiff, 'spectator');
+          plaintiff.role = 'witness';
+          plaintiff.canWalk = false;
+          this.movePlayerToRoleSpot(room, plaintiff, 'witness');
         }
         const nextSuer = this.pickNextSuer(room, prevPlaintiffId);
-        if (nextSuer) {
+        if (nextSuer && nextSuer.id !== (verdict === 'not_guilty' ? defendant?.id : '')) {
           room.suerId = nextSuer.id;
           nextSuer.role = 'plaintiff';
+          nextSuer.canWalk = false;
           this.movePlayerToRoleSpot(room, nextSuer, 'plaintiff');
           this.pushFeed(room, {
             id: makeId('msg'),
@@ -1006,6 +1107,25 @@ export class CourtroomServer {
             kind: 'system',
             timestamp: Date.now(),
           });
+        } else {
+          // Avoid immediately re-seating an acquitted walking defendant if possible
+          const altSuer = Array.from(room.players.values()).find(
+            (p) => p.id !== room.judgeId && p.id !== defendant?.id
+          );
+          if (altSuer) {
+            room.suerId = altSuer.id;
+            altSuer.role = 'plaintiff';
+            altSuer.canWalk = false;
+            this.movePlayerToRoleSpot(room, altSuer, 'plaintiff');
+            this.pushFeed(room, {
+              id: makeId('msg'),
+              senderName: 'Court Clerk',
+              senderRole: 'system',
+              text: `Next up: ${altSuer.name} is now the Suer — choose the next lawsuit.`,
+              kind: 'system',
+              timestamp: Date.now(),
+            });
+          }
         }
         this.broadcastSnapshot(room);
         return;
@@ -1053,6 +1173,7 @@ export class CourtroomServer {
           prop.vz = Math.cos(player.yaw) * 1.2;
         }
         player.heldPropId = null;
+        player.megaphoneActive = false;
         this.broadcast(room, { type: 'player:updated', player });
         return;
       }
@@ -1062,6 +1183,7 @@ export class CourtroomServer {
         const prop = room.props.get(player.heldPropId);
         if (!prop) {
           player.heldPropId = null;
+          player.megaphoneActive = false;
           return;
         }
         const dx = Number.isFinite(msg.dirX) ? msg.dirX : Math.sin(player.yaw);
@@ -1089,13 +1211,21 @@ export class CourtroomServer {
           this.broadcast(room, { type: 'effect:paperBurst', x: prop.x, y: prop.y, z: prop.z });
         }
         player.heldPropId = null;
+        player.megaphoneActive = false;
         this.broadcast(room, { type: 'player:updated', player });
         return;
       }
 
       case 'item:equip': {
         if (player.eliminatedUntil > Date.now()) return;
-        const kind = msg.kind === 'dynamite' ? 'dynamite' : 'tomato';
+        const kind =
+          msg.kind === 'dynamite'
+            ? 'dynamite'
+            : msg.kind === 'confetti_cannon'
+              ? 'confetti_cannon'
+              : msg.kind === 'megaphone'
+                ? 'megaphone'
+                : 'tomato';
         const now = Date.now();
         if (kind === 'dynamite') {
           if (player.dynamiteCooldownUntil > now) {
@@ -1114,7 +1244,12 @@ export class CourtroomServer {
         if (player.heldPropId) {
           const prev = room.props.get(player.heldPropId);
           if (prev) {
-            if (prev.kind === 'tomato' || prev.kind === 'dynamite') {
+            if (
+              prev.kind === 'tomato' ||
+              prev.kind === 'dynamite' ||
+              prev.kind === 'confetti_cannon' ||
+              prev.kind === 'megaphone'
+            ) {
               room.props.delete(prev.id);
               this.broadcast(room, { type: 'prop:removed', propId: prev.id });
             } else {
@@ -1123,11 +1258,27 @@ export class CourtroomServer {
           }
           player.heldPropId = null;
         }
-        const propId = makeId(kind === 'dynamite' ? 'dyn' : 'tom');
+        player.megaphoneActive = false;
+        const propId = makeId(
+          kind === 'dynamite'
+            ? 'dyn'
+            : kind === 'confetti_cannon'
+              ? 'cnf'
+              : kind === 'megaphone'
+                ? 'meg'
+                : 'tom'
+        );
         const prop: PhysicsPropState = {
           id: propId,
           kind,
-          label: kind === 'dynamite' ? 'Dynamite Bundle' : 'Fresh Tomato',
+          label:
+            kind === 'dynamite'
+              ? 'Dynamite Bundle'
+              : kind === 'confetti_cannon'
+                ? 'Confetti Cannon'
+                : kind === 'megaphone'
+                  ? 'Megaphone'
+                  : 'Fresh Tomato',
           x: player.x + Math.sin(player.yaw) * 0.62,
           y: player.y + (player.seatedSeatId ? 1.32 : 1.48),
           z: player.z + Math.cos(player.yaw) * 0.62,
@@ -1143,9 +1294,9 @@ export class CourtroomServer {
           avz: 0,
           heldById: player.id,
           knockedOver: false,
-          mass: kind === 'dynamite' ? 1.1 : 0.25,
-          radius: kind === 'dynamite' ? 0.14 : 0.11,
-          halfHeight: kind === 'dynamite' ? 0.14 : 0.1,
+          mass: kind === 'dynamite' ? 1.1 : kind === 'confetti_cannon' ? 0.75 : kind === 'megaphone' ? 0.65 : 0.25,
+          radius: kind === 'dynamite' ? 0.14 : kind === 'confetti_cannon' || kind === 'megaphone' ? 0.15 : 0.11,
+          halfHeight: kind === 'dynamite' ? 0.14 : kind === 'confetti_cannon' || kind === 'megaphone' ? 0.14 : 0.1,
           homeX: player.x,
           homeY: player.y + 1.2,
           homeZ: player.z,
@@ -1157,6 +1308,151 @@ export class CourtroomServer {
         room.props.set(propId, prop);
         player.heldPropId = propId;
         this.broadcast(room, { type: 'prop:spawned', prop });
+        this.broadcast(room, { type: 'player:updated', player });
+        return;
+      }
+
+      case 'item:toggleMegaphone': {
+        if (player.eliminatedUntil > Date.now() || !player.heldPropId) return;
+        const prop = room.props.get(player.heldPropId);
+        if (!prop || prop.kind !== 'megaphone') return;
+        player.megaphoneActive = typeof msg.active === 'boolean' ? msg.active : !player.megaphoneActive;
+        this.broadcast(room, { type: 'player:updated', player });
+        return;
+      }
+
+      case 'item:fireConfetti': {
+        if (player.eliminatedUntil > Date.now() || !player.heldPropId) return;
+        const prop = room.props.get(player.heldPropId);
+        if (!prop || prop.kind !== 'confetti_cannon') return;
+        const dx = Number.isFinite(msg.dirX) ? msg.dirX : Math.sin(player.yaw);
+        const dy = Number.isFinite(msg.dirY) ? msg.dirY : 0.18;
+        const dz = Number.isFinite(msg.dirZ) ? msg.dirZ : Math.cos(player.yaw);
+        const len = Math.hypot(dx, dy, dz) || 1;
+        const fx = dx / len;
+        const fy = dy / len;
+        const fz = dz / len;
+        this.broadcast(room, {
+          type: 'effect:confettiBlast',
+          x: player.x + fx * 0.65,
+          y: player.y + (player.seatedSeatId ? 1.38 : 1.52) + fy * 0.35,
+          z: player.z + fz * 0.65,
+          dirX: fx,
+          dirY: fy,
+          dirZ: fz,
+        });
+        return;
+      }
+
+      case 'lieDetector:start': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can run a Lie Detector test.' });
+          return;
+        }
+        const target = room.players.get(msg.targetId);
+        if (!target || target.id === player.id) return;
+
+        const placement = computeLieDetectorPlacement(target);
+        // INSTANTLY teleport Judge right in front of the target facing them!
+        player.seatedSeatId = null;
+        player.canWalk = false;
+        player.x = placement.judgeX;
+        player.y = placement.judgeY;
+        player.z = placement.judgeZ;
+        player.yaw = placement.judgeYaw;
+        player.isMoving = false;
+        player.isSprinting = false;
+
+        room.lieDetectorPending = null;
+        room.lieDetector = {
+          active: true,
+          targetId: target.id,
+          targetName: target.name,
+          x: placement.machineX,
+          y: placement.machineY,
+          z: placement.machineZ,
+          yaw: placement.machineYaw,
+          onDesk: placement.onDesk,
+          result: null,
+          rollId: (room.lieDetector?.rollId ?? 0) + 1,
+          testingUntil: 0,
+        };
+
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: `Brought out the Lie Detector for ${target.name}!`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'lieDetector:trigger': {
+        if (!room.lieDetector || !room.lieDetector.active) return;
+        const now = Date.now();
+        if (room.lieDetector.testingUntil > now) return;
+        const outcome: 'truth' | 'lie' = Math.random() < 0.5 ? 'truth' : 'lie';
+        room.lieDetectorPending = outcome;
+        room.lieDetector.result = null;
+        room.lieDetector.rollId += 1;
+        room.lieDetector.testingUntil = now + 900;
+
+        this.broadcast(room, {
+          type: 'effect:lieDetector',
+          phase: 'scan',
+          x: room.lieDetector.x,
+          y: room.lieDetector.y,
+          z: room.lieDetector.z,
+          targetName: room.lieDetector.targetName,
+          rollId: room.lieDetector.rollId,
+        });
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'lieDetector:dismiss': {
+        if (player.id !== room.judgeId) return;
+        room.lieDetector = null;
+        room.lieDetectorPending = null;
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'judge:returnBench': {
+        if (player.id !== room.judgeId) return;
+        room.lieDetector = null;
+        room.lieDetectorPending = null;
+        player.canWalk = false;
+        this.movePlayerToRoleSpot(room, player, 'judge');
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'player:emote': {
+        if (player.eliminatedUntil > Date.now()) return;
+        const valid = msg.emote === 'cry' || msg.emote === 'laugh' || msg.emote === 'uwu' ? msg.emote : 'laugh';
+        const duration = valid === 'uwu' ? 3200 : 4000;
+        const until = Date.now() + duration;
+        player.activeEmote = valid;
+        player.emoteUntil = until;
+        if (valid === 'uwu') {
+          player.lastSpeechText = 'UWU! ✨';
+          player.lastSpeechUntil = until;
+        }
+        this.broadcast(room, { type: 'player:updated', player });
+        this.broadcast(room, { type: 'effect:emote', playerId: player.id, emote: valid, until });
+        return;
+      }
+
+      case 'player:skin': {
+        const gender = msg.skin?.gender === 'girl' ? 'girl' : 'boy';
+        const allowedHair = new Set(['grey', 'brown', 'blond', 'orange']);
+        const hairColor = allowedHair.has(msg.skin?.hairColor) ? msg.skin.hairColor : 'brown';
+        const furry = Boolean(msg.skin?.furry);
+        player.skin = { gender, hairColor: furry ? 'brown' : hairColor, furry };
         this.broadcast(room, { type: 'player:updated', player });
         return;
       }
@@ -1215,10 +1511,34 @@ export class CourtroomServer {
     }
   }
 
+  private pickNonSpectatorJoinRole(room: RoomState): CourtRole {
+    const counts = {
+      witness: 0,
+      lawyer_plaintiff: 0,
+      lawyer_defendant: 0,
+    };
+    for (const p of room.players.values()) {
+      if (p.role === 'witness') counts.witness++;
+      else if (p.role === 'lawyer_plaintiff') counts.lawyer_plaintiff++;
+      else if (p.role === 'lawyer_defendant') counts.lawyer_defendant++;
+    }
+    const entries: Array<[CourtRole, number]> = [
+      ['witness', counts.witness],
+      ['lawyer_plaintiff', counts.lawyer_plaintiff],
+      ['lawyer_defendant', counts.lawyer_defendant],
+    ];
+    entries.sort((a, b) => a[1] - b[1]);
+    // Slight random tie-break among least-populated active roles
+    const min = entries[0][1];
+    const tied = entries.filter((e) => e[1] === min).map((e) => e[0]);
+    return tied[Math.floor(Math.random() * tied.length)];
+  }
+
   private joinRoom(client: ConnectedClient, room: RoomState, rawName: string): void {
     const cleanName = sanitizeText(rawName, 24) || `Citizen ${Math.floor(Math.random() * 900 + 100)}`;
     const isFirst = room.players.size === 0;
-    const role: CourtRole = isFirst ? 'judge' : 'spectator';
+    // Nobody ever spectates — joiners jump straight in as a Witness or Lawyer!
+    const role: CourtRole = isFirst ? 'judge' : this.pickNonSpectatorJoinRole(room);
 
     const placement = resolveRolePlacement(role, client.id, room.players.values());
 
@@ -1226,7 +1546,7 @@ export class CourtroomServer {
       id: client.id,
       name: cleanName,
       role,
-      witnessSide: 'neutral',
+      witnessSide: role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
       x: placement.x,
       y: placement.y,
       z: placement.z,
@@ -1251,6 +1571,11 @@ export class CourtroomServer {
       lastSpeechText: null,
       lastSpeechUntil: 0,
       dynamiteCooldownUntil: 0,
+      canWalk: false,
+      activeEmote: null,
+      emoteUntil: 0,
+      skin: { gender: 'boy', hairColor: 'brown', furry: false },
+      megaphoneActive: false,
       joinedAt: Date.now(),
     };
 
@@ -1272,7 +1597,7 @@ export class CourtroomServer {
       id: makeId('msg'),
       senderName: 'Court Clerk',
       senderRole: 'system',
-      text: `${player.name} entered the courtroom${isFirst ? ' as the Judge' : ''}.`,
+      text: `${player.name} joined as ${role.replace('_', ' ')}.`,
       kind: 'system',
       timestamp: Date.now(),
     });
@@ -1293,6 +1618,10 @@ export class CourtroomServer {
 
     room.clients.delete(client.id);
     room.players.delete(client.id);
+    if (room.lieDetector?.targetId === client.id) {
+      room.lieDetector = null;
+      room.lieDetectorPending = null;
+    }
 
     if (room.players.size === 0) {
       this.rooms.delete(code);
@@ -1303,10 +1632,12 @@ export class CourtroomServer {
       room.hostId = room.players.keys().next().value ?? null;
     }
     if (room.judgeId === client.id) {
-      const nextJudge = room.players.values().next().value ?? null;
+      const remaining = Array.from(room.players.values());
+      const nextJudge = remaining[Math.floor(Math.random() * remaining.length)] ?? null;
       room.judgeId = nextJudge ? nextJudge.id : null;
       if (nextJudge) {
         nextJudge.role = 'judge';
+        nextJudge.canWalk = false;
         this.movePlayerToRoleSpot(room, nextJudge, 'judge');
       }
     }
@@ -1407,9 +1738,14 @@ export class CourtroomServer {
     this.broadcast(room, { type: 'player:updated', player });
   }
 
-  private pickNextSuer(room: RoomState, excludeId?: string): PlayerState | null {
+  private pickNextSuer(room: RoomState, excludeId?: string, randomPick = false): PlayerState | null {
     const candidates = Array.from(room.players.values()).filter((p) => p.id !== room.judgeId);
     if (candidates.length === 0) return null;
+    if (randomPick) {
+      const pool = excludeId ? candidates.filter((p) => p.id !== excludeId) : candidates;
+      const list = pool.length > 0 ? pool : candidates;
+      return list[Math.floor(Math.random() * list.length)];
+    }
     if (!excludeId) return candidates[0];
     const idx = candidates.findIndex((p) => p.id === excludeId);
     return candidates[(idx + 1) % candidates.length];
@@ -1465,6 +1801,7 @@ export class CourtroomServer {
       objections: room.objections,
       props: Array.from(room.props.values()),
       feed: room.feed,
+      lieDetector: room.lieDetector,
       serverTime: Date.now(),
     };
   }
@@ -1508,6 +1845,36 @@ export class CourtroomServer {
       if (room.players.size === 0 && now - room.lastActivityAt > ROOM_IDLE_CLEANUP_MS) {
         this.rooms.delete(code);
         continue;
+      }
+
+      if (
+        room.lieDetector &&
+        room.lieDetector.active &&
+        room.lieDetector.testingUntil > 0 &&
+        now >= room.lieDetector.testingUntil
+      ) {
+        const result: 'truth' | 'lie' = room.lieDetectorPending ?? (Math.random() < 0.5 ? 'truth' : 'lie');
+        room.lieDetectorPending = null;
+        room.lieDetector.testingUntil = 0;
+        room.lieDetector.result = result;
+        this.broadcast(room, {
+          type: 'effect:lieDetector',
+          phase: result,
+          x: room.lieDetector.x,
+          y: room.lieDetector.y,
+          z: room.lieDetector.z,
+          targetName: room.lieDetector.targetName,
+          rollId: room.lieDetector.rollId,
+        });
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: 'Lie Detector',
+          senderRole: 'system',
+          text: `${room.lieDetector.targetName} result: ${result.toUpperCase()}!`,
+          kind: 'system',
+          timestamp: now,
+        });
+        this.broadcastSnapshot(room);
       }
 
       // Auto re-enter eliminated players after dramatic timeout
@@ -1641,29 +2008,30 @@ export class CourtroomServer {
               this.broadcast(room, { type: 'prop:removed', propId: prop.id });
               this.broadcast(room, { type: 'effect:dynamiteExplosion', x: bx, y: by, z: bz });
               this.broadcast(room, { type: 'effect:paperBurst', x: bx, y: by + 0.7, z: bz });
-              // Blast nearby props outward violently!
+              this.broadcast(room, { type: 'effect:paperBurst', x: bx + 0.6, y: by + 1.1, z: bz - 0.6 });
+              // Blast nearby props outward insanely violently across the whole courtroom!
               for (const other of room.props.values()) {
                 if (other.heldById) continue;
                 const dx = other.x - bx;
                 const dz = other.z - bz;
                 const dist = Math.hypot(dx, dz);
-                if (dist < 8.5) {
-                  const strength = (1 - dist / 8.5) * 14.5;
+                if (dist < 14.0) {
+                  const strength = (1 - dist / 14.0) * 25.0;
                   const inv = dist > 0.05 ? 1 / dist : 1;
                   other.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
-                  other.vy += 4.2 + strength * 0.65;
+                  other.vy += 6.5 + strength * 0.85;
                   other.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
-                  other.avx += (Math.random() - 0.5) * 11;
-                  other.avz += (Math.random() - 0.5) * 11;
+                  other.avx += (Math.random() - 0.5) * 20;
+                  other.avz += (Math.random() - 0.5) * 20;
                   if (other.canKnock) other.knockedOver = true;
                 }
               }
-              // Shake nearby players in place
+              // Shake nearly the entire room violently in place
               for (const p of room.players.values()) {
                 if (p.eliminatedUntil > now) continue;
-                if (Math.hypot(p.x - bx, p.z - bz) < 5.5) {
+                if (Math.hypot(p.x - bx, p.z - bz) < 11.5) {
                   p.isRagdoll = true;
-                  p.ragdollUntil = now + 1300;
+                  p.ragdollUntil = now + 2200;
                   this.broadcast(room, {
                     type: 'player:ragdoll',
                     id: p.id,

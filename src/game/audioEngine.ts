@@ -44,6 +44,20 @@ export class CourtroomAudio {
     return this.ctx;
   }
 
+  private runWhenReady(fn: (ctx: AudioContext, out: GainNode, rev: GainNode) => void): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    if (ctx.state !== 'running') {
+      ctx
+        .resume()
+        .then(() => fn(ctx, out, rev))
+        .catch(() => {});
+    } else {
+      fn(ctx, out, rev);
+    }
+  }
+
   private createHallImpulse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {
     const length = Math.floor(ctx.sampleRate * durationSec);
     const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
@@ -322,7 +336,7 @@ export class CourtroomAudio {
   }
 
   /**
-   * Massive realistic non-graphic dynamite blast with rolling hall rumble.
+   * INSANE realistic non-graphic dynamite blast with tectonic sub-bass and rolling hall rumble.
    */
   public playDynamiteExplosion(): void {
     const ctx = this.unlock();
@@ -330,39 +344,344 @@ export class CourtroomAudio {
     const rev = this.reverbSend!;
     const t = ctx.currentTime;
 
-    // Soft-clipping drive for visceral realism
+    // Aggressive soft-clipping waveshaper drive
     const shaper = ctx.createWaveShaper();
     const curve = new Float32Array(256);
     for (let i = 0; i < 256; i++) {
       const x = (i / 255) * 2 - 1;
-      curve[i] = Math.tanh(x * 3.1);
+      curve[i] = Math.tanh(x * 4.2);
     }
     shaper.curve = curve;
     shaper.connect(out);
     shaper.connect(rev);
 
-    // Layer 1: Pressure crack transient
-    this.playNoiseBurst(t, 0.08, 3400, 0.5, 1.9, true);
+    // Layer 1: Twin blinding pressure cracks
+    this.playNoiseBurst(t, 0.065, 3800, 0.45, 2.35, true);
+    this.playNoiseBurst(t + 0.022, 0.11, 2100, 0.55, 2.0, true);
 
-    // Layer 2: Deep sub-bass concussion boom
+    // Layer 2: Tectonic sub-bass concussion drop + secondary chest-punch body
     const sub = ctx.createOscillator();
     const subG = ctx.createGain();
     sub.type = 'sine';
-    sub.frequency.setValueAtTime(160, t);
-    sub.frequency.exponentialRampToValueAtTime(22, t + 1.45);
-    subG.gain.setValueAtTime(2.3, t);
-    subG.gain.exponentialRampToValueAtTime(0.001, t + 1.6);
+    sub.frequency.setValueAtTime(200, t);
+    sub.frequency.exponentialRampToValueAtTime(18, t + 1.85);
+    subG.gain.setValueAtTime(2.8, t);
+    subG.gain.exponentialRampToValueAtTime(0.001, t + 2.05);
     sub.connect(subG);
     subG.connect(shaper);
     sub.start(t);
-    sub.stop(t + 1.65);
+    sub.stop(t + 2.1);
 
-    // Layer 3: Rolling broadband debris roar
-    this.playNoiseBurst(t, 1.35, 360, 0.55, 1.85, true);
-    this.playNoiseBurst(t + 0.03, 0.9, 1150, 0.65, 1.25, true);
-    // Secondary clattering debris
-    this.playNoiseBurst(t + 0.28, 0.45, 2200, 0.9, 0.55, true);
-    this.playNoiseBurst(t + 0.52, 0.35, 1650, 1.0, 0.35, true);
+    const punch = ctx.createOscillator();
+    const punchG = ctx.createGain();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(125, t);
+    punch.frequency.exponentialRampToValueAtTime(26, t + 0.65);
+    punchG.gain.setValueAtTime(2.1, t);
+    punchG.gain.exponentialRampToValueAtTime(0.001, t + 0.72);
+    punch.connect(punchG);
+    punchG.connect(shaper);
+    punch.start(t);
+    punch.stop(t + 0.76);
+
+    // Layer 3: Multi-band rolling thunder & courtroom timber debris roar
+    this.playNoiseBurst(t, 1.85, 260, 0.45, 2.25, true);
+    this.playNoiseBurst(t + 0.03, 1.35, 920, 0.55, 1.7, true);
+    this.playNoiseBurst(t + 0.09, 0.95, 1850, 0.7, 1.15, true);
+    // Cascading falling debris clatter
+    this.playNoiseBurst(t + 0.34, 0.55, 2500, 0.9, 0.72, true);
+    this.playNoiseBurst(t + 0.65, 0.48, 1750, 0.95, 0.52, true);
+    this.playNoiseBurst(t + 0.98, 0.38, 1300, 1.0, 0.34, true);
+
+    // Subtle dramatic ear-ring shimmer aftershock
+    const ring = ctx.createOscillator();
+    const ringG = ctx.createGain();
+    ring.type = 'sine';
+    ring.frequency.setValueAtTime(3400, t + 0.04);
+    ringG.gain.setValueAtTime(0.001, t + 0.04);
+    ringG.gain.linearRampToValueAtTime(0.055, t + 0.14);
+    ringG.gain.exponentialRampToValueAtTime(0.0005, t + 1.55);
+    ring.connect(ringG);
+    ringG.connect(out);
+    ring.start(t + 0.04);
+    ring.stop(t + 1.6);
+  }
+
+  /**
+   * Pressurized Confetti Cannon CO2 pop + crisp foil flutter + celebratory chord.
+   */
+  public playConfettiCannon(): void {
+    const ctx = this.unlock();
+    const out = this.masterGain!;
+    const rev = this.reverbSend!;
+    const t = ctx.currentTime;
+
+    // Punchy pressurized pop
+    const pop = ctx.createOscillator();
+    const popG = ctx.createGain();
+    pop.type = 'sine';
+    pop.frequency.setValueAtTime(320, t);
+    pop.frequency.exponentialRampToValueAtTime(64, t + 0.13);
+    popG.gain.setValueAtTime(1.25, t);
+    popG.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    pop.connect(popG);
+    popG.connect(out);
+    popG.connect(rev);
+    pop.start(t);
+    pop.stop(t + 0.18);
+
+    // Air & shimmering foil flutter
+    this.playNoiseBurst(t, 0.14, 2400, 0.7, 1.05, true);
+    this.playNoiseBurst(t + 0.05, 0.32, 4600, 0.9, 0.45, true);
+
+    // Dramatic slow festive chord bloom
+    const chord = [523.25, 659.25, 783.99, 1046.5];
+    chord.forEach((freq, i) => {
+      const start = t + 0.04 + i * 0.035;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      g.gain.setValueAtTime(0.001, start);
+      g.gain.linearRampToValueAtTime(0.16, start + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.85);
+      osc.connect(g);
+      g.connect(out);
+      g.connect(rev);
+      osc.start(start);
+      osc.stop(start + 0.9);
+    });
+  }
+
+  /**
+   * Comedic sobbing cry emote sound.
+   */
+  public playEmoteCry(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      const sobs = [0, 0.34, 0.68, 1.02];
+      sobs.forEach((offset, idx) => {
+        const start = t + offset;
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = 'sawtooth';
+        const base = 540 - idx * 24;
+        osc.frequency.setValueAtTime(base, start);
+        osc.frequency.exponentialRampToValueAtTime(base * 0.62, start + 0.27);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(1650, start);
+        g.gain.setValueAtTime(0.001, start);
+        g.gain.linearRampToValueAtTime(0.46, start + 0.035);
+        g.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(out);
+        g.connect(rev);
+        osc.start(start);
+        osc.stop(start + 0.33);
+      });
+    });
+  }
+
+  /**
+   * Bouncy rhythmic courtroom laugh emote sound.
+   */
+  public playEmoteLaugh(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      const pitches = [350, 420, 390, 450, 370, 430];
+      pitches.forEach((freq, i) => {
+        const start = t + i * 0.135;
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, start);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.2, start + 0.045);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.78, start + 0.11);
+        filter.type = 'lowpass';
+        filter.frequency.value = freq * 3.4;
+        g.gain.setValueAtTime(0.001, start);
+        g.gain.linearRampToValueAtTime(0.62, start + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, start + 0.125);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(out);
+        g.connect(rev);
+        osc.start(start);
+        osc.stop(start + 0.14);
+      });
+    });
+  }
+
+  /**
+   * Cute high-pitched synthesized "UwU" vocal sound (100% offline procedural Web Audio).
+   */
+  public playEmoteUwu(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const vib = ctx.createOscillator();
+      const vibGain = ctx.createGain();
+      const lp = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(540, t);
+      osc.frequency.exponentialRampToValueAtTime(780, t + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(500, t + 0.24);
+      osc.frequency.exponentialRampToValueAtTime(940, t + 0.42);
+      osc.frequency.exponentialRampToValueAtTime(670, t + 0.56);
+
+      vib.type = 'sine';
+      vib.frequency.value = 6.5;
+      vibGain.gain.value = 14;
+      vib.connect(vibGain);
+      vibGain.connect(osc.frequency);
+
+      lp.type = 'lowpass';
+      lp.frequency.value = 2600;
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.75, t + 0.04);
+      g.gain.setValueAtTime(0.62, t + 0.22);
+      g.gain.linearRampToValueAtTime(0.78, t + 0.36);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.62);
+
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(out);
+      g.connect(rev);
+
+      osc.start(t);
+      vib.start(t);
+      osc.stop(t + 0.65);
+      vib.stop(t + 0.65);
+    });
+  }
+
+  /**
+   * Crisp PA mic click/squelch when raising or lowering the Megaphone.
+   */
+  public playMegaphoneClick(active: boolean): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      this.playNoiseBurst(t, 0.035, 2900, 1.3, 0.55, false);
+
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(active ? 980 : 620, t);
+      osc.frequency.exponentialRampToValueAtTime(active ? 1560 : 340, t + 0.09);
+      g.gain.setValueAtTime(0.32, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      osc.connect(g);
+      g.connect(out);
+      g.connect(rev);
+      osc.start(t);
+      osc.stop(t + 0.13);
+    });
+  }
+
+  /**
+   * Dramatic accelerating polygraph scan pulse sequence (~0.88s) when pressing the Blue Button.
+   */
+  public playLieDetectorScan(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      // Mechanical blue button click
+      this.playNoiseBurst(t, 0.025, 2800, 1.2, 0.7, true);
+
+      // Accelerating polygraph ECG beeps
+      const times = [0.02, 0.18, 0.32, 0.45, 0.56, 0.66, 0.75, 0.83];
+      times.forEach((offset, idx) => {
+        const start = t + offset;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(640 + idx * 72, start);
+        g.gain.setValueAtTime(0.001, start);
+        g.gain.linearRampToValueAtTime(0.36, start + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.001, start + 0.085);
+        osc.connect(g);
+        g.connect(out);
+        g.connect(rev);
+        osc.start(start);
+        osc.stop(start + 0.095);
+      });
+
+      // Low tension CRT hum underneath
+      const hum = ctx.createOscillator();
+      const hg = ctx.createGain();
+      hum.type = 'triangle';
+      hum.frequency.setValueAtTime(110, t);
+      hum.frequency.linearRampToValueAtTime(165, t + 0.88);
+      hg.gain.setValueAtTime(0.001, t);
+      hg.gain.linearRampToValueAtTime(0.22, t + 0.15);
+      hg.gain.exponentialRampToValueAtTime(0.001, t + 0.9);
+      hum.connect(hg);
+      hg.connect(out);
+      hum.start(t);
+      hum.stop(t + 0.92);
+    });
+  }
+
+  /**
+   * Unmistakable TRUTH chime vs LIE buzzer!
+   */
+  public playLieDetectorResult(result: 'truth' | 'lie'): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      if (result === 'truth') {
+        // Bright authoritative DING-DING! + harmonic chord
+        const notes = [880, 1318.51, 1760];
+        notes.forEach((freq, i) => {
+          const start = t + i * 0.095;
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, start);
+          g.gain.setValueAtTime(0.001, start);
+          g.gain.linearRampToValueAtTime(0.55, start + 0.015);
+          g.gain.exponentialRampToValueAtTime(0.001, start + 0.95);
+          osc.connect(g);
+          g.connect(out);
+          g.connect(rev);
+          osc.start(start);
+          osc.stop(start + 1.0);
+        });
+      } else {
+        // LOUD game-show double LIE buzzer!
+        const bursts = [
+          { start: t, dur: 0.24 },
+          { start: t + 0.29, dur: 0.56 },
+        ];
+        for (const b of bursts) {
+          for (const freq of [136, 145, 212]) {
+            const osc = ctx.createOscillator();
+            const lp = ctx.createBiquadFilter();
+            const g = ctx.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(freq, b.start);
+            lp.type = 'lowpass';
+            lp.frequency.setValueAtTime(1450, b.start);
+            g.gain.setValueAtTime(0.001, b.start);
+            g.gain.linearRampToValueAtTime(0.45, b.start + 0.02);
+            g.gain.setValueAtTime(0.42, b.start + b.dur * 0.72);
+            g.gain.exponentialRampToValueAtTime(0.001, b.start + b.dur);
+            osc.connect(lp);
+            lp.connect(g);
+            g.connect(out);
+            g.connect(rev);
+            osc.start(b.start);
+            osc.stop(b.start + b.dur + 0.04);
+          }
+        }
+        this.playNoiseBurst(t, 0.14, 920, 0.9, 0.45, true);
+      }
+    });
   }
 
   private playNoiseBurst(

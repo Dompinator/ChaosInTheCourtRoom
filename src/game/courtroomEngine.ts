@@ -5,9 +5,12 @@ import { animateCharacterRig, createCharacterRig, syncCharacterAppearance, type 
 import { buildCourtroom, type CourtroomBuildResult } from './courtroomBuilder';
 import { CourtroomEffects } from './effectsManager';
 import { createCourtroomTextures, type CourtroomTextureSet } from './proceduralTextures';
+import { createLieDetectorVisual, type LieDetectorVisual } from './lieDetectorVisual';
 import { buildPropMesh } from './propFactory';
 import type {
   ClientMessage,
+  EmoteKind,
+  LieDetectorState,
   PhysicsPropState,
   PlayerState,
   RoomSnapshot,
@@ -20,7 +23,13 @@ export interface EngineCallbacks {
   onPromptChange: (prompt: string | null) => void;
   onRedButtonClick: () => void;
   onGavelClick: () => void;
+  onBlueButtonClick?: () => void;
+  onPlayerClick?: (playerId: string) => void;
+  onToggleJudgeActions?: () => void;
   onToggleDrawer: () => void;
+  onToggleEmoteWheel?: () => void;
+  onToggleSkinMenu?: () => void;
+  onUnlockFurry?: () => void;
   onPointerLockChange?: (locked: boolean) => void;
   onContextLost?: () => void;
 }
@@ -83,6 +92,8 @@ export class CourtroomEngine {
   private rigs = new Map<string, CharacterRig>();
   private props = new Map<string, PropVisual>();
   private activeCalledWitnessId: string | null = null;
+  private lieDetectorState: LieDetectorState | null = null;
+  private lieDetectorVisual: LieDetectorVisual;
 
   // Local player physics / camera state (zoomed-in by default!)
   private camYaw = 0; // looking toward -Z (Judge)
@@ -90,6 +101,7 @@ export class CourtroomEngine {
   private cameraMode: 'third' | 'first' = 'first';
   private mouseSensitivity = 0.0042;
   private isPointerLocked = false;
+  private overlayOpen = false;
   private isDragging = false;
   private dragMoved = 0;
   private lastPointerX = 0;
@@ -99,7 +111,7 @@ export class CourtroomEngine {
   private gavelAnimTimer = 0;
   private gavelIntensity: 'normal' | 'heavy' = 'normal';
   private buttonPressTimer = 0;
-  private hoveredInteractable: 'red_button' | 'gavel' | null = null;
+  private hoveredInteractable: 'red_button' | 'gavel' | 'blue_button' | null = null;
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
   private lastPrompt: string | null = null;
@@ -107,6 +119,15 @@ export class CourtroomEngine {
 
   private nearestProp: PropVisual | null = null;
   private camInitialized = false;
+  private lastConfettiFireAt = 0;
+  private cannonRecoil = 0;
+  private equipAnim = 0;
+  private lastHeldId: string | null = null;
+
+  // 3rd-person Orbiting Camera (toggled with X, starts in front of player and lets player rotate around)
+  private orbitCamActive = false;
+  private orbitCamYaw = 0;
+  private orbitCamPitch = -0.14;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks, audio: CourtroomAudio) {
     this.container = container;
@@ -170,6 +191,8 @@ export class CourtroomEngine {
     this.textures = createCourtroomTextures(this.renderer.capabilities.getMaxAnisotropy());
     this.courtroom = buildCourtroom(this.textures);
     this.scene.add(this.courtroom.group);
+    this.lieDetectorVisual = createLieDetectorVisual();
+    this.scene.add(this.lieDetectorVisual.group);
     this.effects = new CourtroomEffects(this.scene, this.textures);
 
     if (!this.isSoftwareGl) {
@@ -204,10 +227,20 @@ export class CourtroomEngine {
     this.inRoom = inRoom;
     this.localPlayerId = localPlayerId;
     if (!inRoom) {
+      this.orbitCamActive = false;
       this.unlockPointer();
       this.clearEntities();
       this.setPrompt(null);
       this.camInitialized = false;
+    }
+  }
+
+  public setOverlayOpen(open: boolean): void {
+    this.overlayOpen = open;
+    if (open) {
+      this.isDragging = false;
+      this.keys.clear();
+      this.unlockPointer();
     }
   }
 
@@ -222,7 +255,7 @@ export class CourtroomEngine {
   }
 
   public lockPointer(): void {
-    if (!this.inRoom) return;
+    if (!this.inRoom || this.overlayOpen) return;
     try {
       const el = this.renderer.domElement;
       if (document.pointerLockElement !== el && typeof el.requestPointerLock === 'function') {
@@ -238,6 +271,7 @@ export class CourtroomEngine {
 
   public applySnapshot(snapshot: RoomSnapshot): void {
     this.activeCalledWitnessId = snapshot.activeLawsuit?.calledWitnessId ?? null;
+    this.lieDetectorState = snapshot.lieDetector ?? null;
 
     // Sync players
     const aliveIds = new Set<string>();
@@ -276,6 +310,11 @@ export class CourtroomEngine {
     const existing = this.players.get(player.id);
     if (!existing) {
       const rig = createCharacterRig(player, this.textures.contactShadow);
+      rig.root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.userData.playerId = player.id;
+        }
+      });
       this.scene.add(rig.root);
       this.rigs.set(player.id, rig);
       this.players.set(player.id, { ...player });
@@ -283,24 +322,36 @@ export class CourtroomEngine {
       // For local player, server is authoritative for fixed seat/standing spot; preserve user's look yaw unless relocated
       if (player.id === this.localPlayerId) {
         const dist = Math.hypot(player.x - existing.x, player.z - existing.z);
+        const canWalkChanged = player.canWalk !== existing.canWalk;
         const relocated =
+          canWalkChanged ||
           player.seatedSeatId !== existing.seatedSeatId ||
-          dist > 0.25 ||
           Math.abs(player.y - existing.y) > 0.1 ||
-          player.eliminatedUntil !== existing.eliminatedUntil;
-        existing.x = player.x;
-        existing.y = player.y;
-        existing.z = player.z;
-        if (relocated) {
+          player.eliminatedUntil !== existing.eliminatedUntil ||
+          (!player.canWalk && dist > 0.25) ||
+          (player.canWalk && dist > 1.8);
+        if (relocated || !player.canWalk) {
+          existing.x = player.x;
+          existing.y = player.y;
+          existing.z = player.z;
+        }
+        if (relocated && !player.canWalk) {
           existing.yaw = player.yaw;
           this.camYaw = player.yaw + Math.PI;
           if (player.seatedSeatId === 'judge_throne') {
             this.camPitch = -0.22;
+          } else {
+            this.camPitch = -0.08;
           }
         }
         existing.role = player.role;
         existing.witnessSide = player.witnessSide;
         existing.seatedSeatId = player.seatedSeatId;
+        existing.canWalk = player.canWalk;
+        existing.activeEmote = player.activeEmote;
+        existing.emoteUntil = player.emoteUntil;
+        existing.skin = player.skin;
+        existing.megaphoneActive = player.megaphoneActive;
         existing.heldPropId = player.heldPropId;
         existing.dynamiteCooldownUntil = player.dynamiteCooldownUntil;
         existing.isRagdoll = player.isRagdoll;
@@ -466,7 +517,34 @@ export class CourtroomEngine {
   public triggerDynamiteExplosion(x: number, y: number, z: number): void {
     this.audio.playDynamiteExplosion();
     this.effects.spawnDynamiteExplosion(x, y, z);
-    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.42);
+    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 1.45);
+  }
+
+  public triggerConfettiBlast(
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ): void {
+    this.audio.playConfettiCannon();
+    this.effects.spawnConfettiBlast(x, y, z, dirX, dirY, dirZ);
+  }
+
+  public triggerEmoteSound(emote: EmoteKind): void {
+    if (emote === 'cry') this.audio.playEmoteCry();
+    else if (emote === 'laugh') this.audio.playEmoteLaugh();
+    else if (emote === 'uwu') this.audio.playEmoteUwu();
+  }
+
+  public triggerLieDetectorEffect(phase: 'scan' | 'truth' | 'lie'): void {
+    if (phase === 'scan') {
+      this.lieDetectorVisual.triggerPressAnim();
+      this.audio.playLieDetectorScan();
+    } else {
+      this.audio.playLieDetectorResult(phase);
+    }
   }
 
   public clearBlood(): void {
@@ -478,6 +556,28 @@ export class CourtroomEngine {
     if (!local || local.eliminatedUntil > Date.now()) return;
 
     if (local.heldPropId) {
+      const held = this.props.get(local.heldPropId);
+      if (held?.state.kind === 'confetti_cannon') {
+        const now = Date.now();
+        if (now - this.lastConfettiFireAt < 800) return;
+        this.lastConfettiFireAt = now;
+        this.cannonRecoil = 1.0;
+        this.audio.unlock();
+        this.camera.getWorldDirection(_camForward);
+        this.callbacks.send({
+          type: 'item:fireConfetti',
+          dirX: _camForward.x,
+          dirY: Math.max(-0.5, _camForward.y + 0.14),
+          dirZ: _camForward.z,
+        });
+        return;
+      }
+      if (held?.state.kind === 'megaphone') {
+        const nextActive = !local.megaphoneActive;
+        this.audio.playMegaphoneClick(nextActive);
+        this.callbacks.send({ type: 'item:toggleMegaphone', active: nextActive });
+        return;
+      }
       this.callbacks.send({ type: 'prop:drop' });
       return;
     }
@@ -517,6 +617,7 @@ export class CourtroomEngine {
   }
 
   private clearEntities(): void {
+    this.lieDetectorState = null;
     for (const rig of this.rigs.values()) {
       this.scene.remove(rig.root);
       rig.dispose();
@@ -540,39 +641,67 @@ export class CourtroomEngine {
     };
     el.addEventListener('webglcontextlost', onContextLost);
 
-    const raycastCenter = (): 'red_button' | 'gavel' | null => {
+    const getInteractableMeshes = (): THREE.Object3D[] => {
+      const list: THREE.Object3D[] = [
+        ...this.courtroom.redButtonInteractMeshes,
+        ...this.courtroom.gavelInteractMeshes,
+      ];
+      if (this.lieDetectorState?.active) {
+        list.push(...this.lieDetectorVisual.blueButtonInteractMeshes);
+      }
+      return list;
+    };
+
+    const raycastCenter = (): 'red_button' | 'gavel' | 'blue_button' | null => {
       this.pointerNdc.set(0, 0);
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-      const hits = this.raycaster.intersectObjects(
-        [...this.courtroom.redButtonInteractMeshes, ...this.courtroom.gavelInteractMeshes],
-        false
-      );
+      const hits = this.raycaster.intersectObjects(getInteractableMeshes(), false);
       if (hits.length > 0) {
         const tag = hits[0].object.userData.interactable;
-        if (tag === 'red_button' || tag === 'gavel') return tag;
+        if (tag === 'red_button' || tag === 'gavel' || tag === 'blue_button') return tag;
       }
       return null;
     };
 
-    const raycastBench = (clientX: number, clientY: number): 'red_button' | 'gavel' | null => {
+    const raycastBench = (clientX: number, clientY: number): 'red_button' | 'gavel' | 'blue_button' | null => {
       if (this.isPointerLocked) return raycastCenter();
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-      const hits = this.raycaster.intersectObjects(
-        [...this.courtroom.redButtonInteractMeshes, ...this.courtroom.gavelInteractMeshes],
-        false
-      );
+      const hits = this.raycaster.intersectObjects(getInteractableMeshes(), false);
       if (hits.length > 0) {
         const tag = hits[0].object.userData.interactable;
-        if (tag === 'red_button' || tag === 'gavel') return tag;
+        if (tag === 'red_button' || tag === 'gavel' || tag === 'blue_button') return tag;
       }
       return null;
     };
 
-    const triggerBenchHit = (hit: 'red_button' | 'gavel' | null): boolean => {
+    const raycastRemotePlayer = (clientX: number, clientY: number): string | null => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const targets: THREE.Object3D[] = [];
+      for (const [id, rig] of this.rigs.entries()) {
+        if (id !== this.localPlayerId && rig.root.visible) {
+          targets.push(rig.root);
+        }
+      }
+      if (targets.length === 0) return null;
+      const hits = this.raycaster.intersectObjects(targets, true);
+      for (const h of hits) {
+        const pid = h.object.userData.playerId;
+        if (typeof pid === 'string' && pid !== this.localPlayerId) {
+          return pid;
+        }
+      }
+      return null;
+    };
+
+    const triggerBenchHit = (hit: 'red_button' | 'gavel' | 'blue_button' | null): boolean => {
       if (hit === 'red_button') {
         this.triggerRedButtonPress();
         this.callbacks.onRedButtonClick();
@@ -582,11 +711,17 @@ export class CourtroomEngine {
         this.callbacks.onGavelClick();
         return true;
       }
+      if (hit === 'blue_button') {
+        this.lieDetectorVisual.triggerPressAnim();
+        this.callbacks.onBlueButtonClick?.();
+        return true;
+      }
       return false;
     };
 
     const onPointerLockChange = () => {
       this.isPointerLocked = document.pointerLockElement === el;
+      this.keys.clear();
       if (this.isPointerLocked) {
         this.isDragging = false;
         el.style.cursor = 'none';
@@ -648,12 +783,21 @@ export class CourtroomEngine {
     const onPointerMove = (e: PointerEvent) => {
       if (!this.inRoom) return;
       if (this.isPointerLocked) {
-        this.camYaw -= e.movementX * this.mouseSensitivity;
-        this.camPitch = THREE.MathUtils.clamp(
-          this.camPitch - e.movementY * this.mouseSensitivity,
-          -1.05,
-          0.78
-        );
+        if (this.orbitCamActive) {
+          this.orbitCamYaw -= e.movementX * this.mouseSensitivity;
+          this.orbitCamPitch = THREE.MathUtils.clamp(
+            this.orbitCamPitch - e.movementY * this.mouseSensitivity,
+            -0.95,
+            0.55
+          );
+        } else {
+          this.camYaw -= e.movementX * this.mouseSensitivity;
+          this.camPitch = THREE.MathUtils.clamp(
+            this.camPitch - e.movementY * this.mouseSensitivity,
+            -1.05,
+            0.78
+          );
+        }
         this.hoveredInteractable = raycastCenter();
       } else if (this.isDragging) {
         const dx = e.clientX - this.lastPointerX;
@@ -661,12 +805,24 @@ export class CourtroomEngine {
         this.dragMoved += Math.abs(dx) + Math.abs(dy);
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
-        this.camYaw -= dx * this.mouseSensitivity;
-        this.camPitch = THREE.MathUtils.clamp(this.camPitch - dy * this.mouseSensitivity, -1.05, 0.78);
+        if (this.orbitCamActive) {
+          this.orbitCamYaw -= dx * this.mouseSensitivity;
+          this.orbitCamPitch = THREE.MathUtils.clamp(
+            this.orbitCamPitch - dy * this.mouseSensitivity,
+            -0.95,
+            0.55
+          );
+        } else {
+          this.camYaw -= dx * this.mouseSensitivity;
+          this.camPitch = THREE.MathUtils.clamp(this.camPitch - dy * this.mouseSensitivity, -1.05, 0.78);
+        }
       } else {
         const hit = raycastBench(e.clientX, e.clientY);
         this.hoveredInteractable = hit;
-        el.style.cursor = hit ? 'pointer' : 'grab';
+        const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+        const hoveringPlayer =
+          !hit && local?.role === 'judge' && Boolean(raycastRemotePlayer(e.clientX, e.clientY));
+        el.style.cursor = hit || hoveringPlayer ? 'pointer' : 'grab';
       }
     };
 
@@ -677,10 +833,17 @@ export class CourtroomEngine {
       }
       const wasClick = this.isDragging && this.dragMoved < 8;
       this.isDragging = false;
-      if (wasClick && this.inRoom) {
+      if (wasClick && this.inRoom && !this.overlayOpen) {
         const hit = raycastBench(e.clientX, e.clientY);
         if (!triggerBenchHit(hit)) {
           if (e.button === 0) {
+            const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+            const clickedPlayerId =
+              local?.role === 'judge' ? raycastRemotePlayer(e.clientX, e.clientY) : null;
+            if (clickedPlayerId) {
+              this.callbacks.onPlayerClick?.(clickedPlayerId);
+              return;
+            }
             this.lockPointer();
           }
         }
@@ -706,16 +869,52 @@ export class CourtroomEngine {
       this.keys.add(code);
       if (!this.inRoom) return;
 
-      if (code === 'Digit1') {
+      // Secret B + E chord unlocks the hidden Furry skin inside the Z Skin Menu (only blocks B/E, never 1/2/3/X!)
+      if ((code === 'KeyB' || code === 'KeyE') && this.keys.has('KeyB') && this.keys.has('KeyE')) {
+        if (!e.repeat) {
+          this.callbacks.onUnlockFurry?.();
+        }
+        return;
+      }
+
+      if (code === 'KeyB' && !e.repeat) {
+        this.callbacks.onToggleEmoteWheel?.();
+      } else if (code === 'KeyZ' && !e.repeat) {
+        this.callbacks.onToggleSkinMenu?.();
+      } else if ((code === 'KeyX' || e.key === 'x' || e.key === 'X') && !e.repeat) {
+        this.orbitCamActive = !this.orbitCamActive;
+        if (this.orbitCamActive) {
+          const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+          this.orbitCamYaw = local ? local.yaw : this.camYaw + Math.PI;
+          this.orbitCamPitch = -0.14;
+        }
+      } else if (code === 'Digit1' || code === 'Numpad1' || e.key === '1') {
+        if (document.querySelector('[data-emote-wheel]')) return;
         this.audio.unlock();
         this.callbacks.send({ type: 'item:equip', kind: 'tomato' });
-      } else if (code === 'Digit2') {
+      } else if (code === 'Digit2' || code === 'Numpad2' || e.key === '2') {
+        if (document.querySelector('[data-emote-wheel]')) return;
         this.audio.unlock();
         this.callbacks.send({ type: 'item:equip', kind: 'dynamite' });
-      } else if (code === 'KeyE') this.triggerInteract();
-      else if (code === 'KeyF') this.triggerThrow();
-      else if (code === 'KeyQ') this.triggerKnock();
-      else if (code === 'Tab') {
+      } else if (code === 'Digit3' || code === 'Numpad3' || e.key === '3') {
+        if (document.querySelector('[data-emote-wheel]')) return;
+        this.audio.unlock();
+        this.callbacks.send({ type: 'item:equip', kind: 'confetti_cannon' });
+      } else if (code === 'Digit4' || code === 'Numpad4' || e.key === '4') {
+        if (document.querySelector('[data-emote-wheel]')) return;
+        this.audio.unlock();
+        this.callbacks.send({ type: 'item:equip', kind: 'megaphone' });
+      } else if (code === 'KeyE') {
+        this.triggerInteract();
+      } else if (code === 'KeyF') this.triggerThrow();
+      else if (code === 'KeyQ' && !e.repeat) {
+        const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+        if (local?.role === 'judge') {
+          this.callbacks.onToggleJudgeActions?.();
+        } else {
+          this.triggerKnock();
+        }
+      } else if (code === 'Tab') {
         e.preventDefault();
         this.callbacks.onToggleDrawer();
       }
@@ -727,10 +926,17 @@ export class CourtroomEngine {
       this.keys.clear();
       this.isDragging = false;
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        this.keys.clear();
+        this.isDragging = false;
+      }
+    };
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
 
     // Store cleanup on instance
     this.cleanupEvents = () => {
@@ -742,9 +948,10 @@ export class CourtroomEngine {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       el.removeEventListener('contextmenu', onContextMenu);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }
 
@@ -785,7 +992,6 @@ export class CourtroomEngine {
     if (!local) return;
 
     const eliminated = local.eliminatedUntil > now;
-    // Players cannot walk around — everyone stays seated (or standing in overflow) and can freely look around.
     local.isMoving = false;
     local.isSprinting = false;
     local.vy = 0;
@@ -793,9 +999,46 @@ export class CourtroomEngine {
     if (!eliminated && !local.isRagdoll) {
       local.yaw = this.camYaw + Math.PI;
 
+      // Acquitted (NOT GUILTY) defendant stands up and can freely walk around the courtroom with WASD!
+      if (local.canWalk && !this.overlayOpen) {
+        let moveF = 0;
+        let moveR = 0;
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveF += 1;
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveF -= 1;
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveR += 1;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveR -= 1;
+        if (moveF !== 0 || moveR !== 0) {
+          const len = Math.hypot(moveF, moveR);
+          moveF /= len;
+          moveR /= len;
+          const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+          const speed = sprinting ? 6.6 : 4.2;
+          const fwdX = -Math.sin(this.camYaw);
+          const fwdZ = -Math.cos(this.camYaw);
+          const rightX = Math.cos(this.camYaw);
+          const rightZ = -Math.sin(this.camYaw);
+          local.x = THREE.MathUtils.clamp(
+            local.x + (fwdX * moveF + rightX * moveR) * speed * dt,
+            COURTROOM_BOUNDS.minX + 0.35,
+            COURTROOM_BOUNDS.maxX - 0.35
+          );
+          local.z = THREE.MathUtils.clamp(
+            local.z + (fwdZ * moveF + rightZ * moveR) * speed * dt,
+            COURTROOM_BOUNDS.minZ + 0.35,
+            COURTROOM_BOUNDS.maxZ - 0.35
+          );
+          local.y = 0;
+          local.seatedSeatId = null;
+          local.isMoving = true;
+          local.isSprinting = sprinting;
+        }
+      }
+
       // Update contextual prompt (only shows physical object hints)
       if (this.hoveredInteractable === 'red_button') {
-        this.setPrompt('Click RED button · Declare Guilty');
+        this.setPrompt('Click RED button · Choose Verdict');
+      } else if (this.hoveredInteractable === 'blue_button') {
+        this.setPrompt('Click BLUE button · Run Lie Detector Test');
       } else if (this.hoveredInteractable === 'gavel') {
         this.setPrompt('Click Hammer · Deafening Slam');
       } else if (local.heldPropId) {
@@ -804,6 +1047,14 @@ export class CourtroomEngine {
           this.setPrompt('Click / F · Throw Tomato   |   E · Drop');
         } else if (held?.state.kind === 'dynamite') {
           this.setPrompt('Click / F · Throw Dynamite   |   E · Drop');
+        } else if (held?.state.kind === 'confetti_cannon') {
+          this.setPrompt('E · BLAST Confetti!   |   Click / F · Throw Cannon');
+        } else if (held?.state.kind === 'megaphone') {
+          this.setPrompt(
+            local.megaphoneActive
+              ? 'SPEAKING LOUD TO ENTIRE ROOM · E · Lower Megaphone   |   Click / F · Throw'
+              : 'E · Put to Mouth (LOUD Room Voice!)   |   Click / F · Throw'
+          );
         } else {
           this.setPrompt(`Click / F · Throw ${held?.state.label ?? 'prop'}   |   E · Drop`);
         }
@@ -811,6 +1062,8 @@ export class CourtroomEngine {
         this.nearestProp = this.findNearestProp(local, 2.25, false);
         if (this.nearestProp) {
           this.setPrompt(`E · Pick up ${this.nearestProp.state.label}   |   Q · Knock over`);
+        } else if (this.orbitCamActive) {
+          this.setPrompt('Orbit Camera · Move/drag mouse to rotate · Press X to exit');
         } else {
           this.setPrompt(null);
         }
@@ -821,7 +1074,15 @@ export class CourtroomEngine {
       this.setPrompt('You were exploded out of court! Returning shortly...');
     }
 
-    // Throttled look-direction emit (20 Hz) — position stays anchored at server seat/standing spot
+    // Track held item equip pop & recoil decay
+    if (local.heldPropId !== this.lastHeldId) {
+      this.lastHeldId = local.heldPropId;
+      if (local.heldPropId) this.equipAnim = 1.0;
+    }
+    this.equipAnim = THREE.MathUtils.damp(this.equipAnim, 0, 12, dt);
+    this.cannonRecoil = THREE.MathUtils.damp(this.cannonRecoil, 0, 10, dt);
+
+    // Throttled look/walk emit (20 Hz)
     this.moveSendTimer += dt;
     if (this.moveSendTimer >= 0.05) {
       this.moveSendTimer = 0;
@@ -832,15 +1093,39 @@ export class CourtroomEngine {
         z: local.z,
         yaw: local.yaw,
         vy: 0,
-        isMoving: false,
-        isSprinting: false,
+        isMoving: local.isMoving,
+        isSprinting: local.isSprinting,
       });
     }
 
     // Camera follow
     const shakeX = (Math.random() - 0.5) * this.effects.shakeAmount;
     const shakeY = (Math.random() - 0.5) * this.effects.shakeAmount;
-    if (this.cameraMode === 'first' && !eliminated) {
+    if (this.orbitCamActive && !eliminated) {
+      // 3rd-person Orbiting Camera (X key): starts in front of player and rotates freely around!
+      const dist = 2.15;
+      const desiredX = THREE.MathUtils.clamp(
+        local.x + Math.sin(this.orbitCamYaw) * Math.cos(this.orbitCamPitch) * dist,
+        COURTROOM_BOUNDS.minX + 0.4,
+        COURTROOM_BOUNDS.maxX - 0.4
+      );
+      const desiredZ = THREE.MathUtils.clamp(
+        local.z + Math.cos(this.orbitCamYaw) * Math.cos(this.orbitCamPitch) * dist,
+        COURTROOM_BOUNDS.minZ + 0.4,
+        COURTROOM_BOUNDS.maxZ - 0.4
+      );
+      const desiredY = THREE.MathUtils.clamp(
+        local.y + 1.58 - Math.sin(this.orbitCamPitch) * dist,
+        0.75,
+        COURTROOM_BOUNDS.ceilingY - 0.6
+      );
+      _targetPos.set(desiredX + shakeX, desiredY + shakeY, desiredZ);
+      this.camera.position.lerp(_targetPos, 1 - Math.exp(-12 * dt));
+      _lookTarget.set(local.x, local.y + (local.seatedSeatId ? 1.25 : 1.38), local.z);
+      this.camera.lookAt(_lookTarget);
+      const localRig = this.rigs.get(local.id);
+      if (localRig) localRig.root.visible = true;
+    } else if (this.cameraMode === 'first' && !eliminated) {
       _targetPos.set(local.x + shakeX, local.y + (local.seatedSeatId ? 1.52 : 1.68) + shakeY, local.z);
       this.camera.position.lerp(_targetPos, 1 - Math.exp(-18 * dt));
       _lookTarget.set(
@@ -1010,12 +1295,24 @@ export class CourtroomEngine {
         rig.currentYaw += deltaYaw * (1 - Math.exp(-12 * dt));
         rig.root.rotation.y = rig.currentYaw;
 
-        this.voiceChat?.updatePeerPosition(id, rig.currentX, rig.currentY, rig.currentZ, player.mutedByJudge);
+        this.voiceChat?.updatePeerPosition(
+          id,
+          rig.currentX,
+          rig.currentY,
+          rig.currentZ,
+          player.mutedByJudge,
+          player.megaphoneActive
+        );
       }
 
       syncCharacterAppearance(rig, player, nowEpoch);
       animateCharacterRig(rig, player, dt, nowEpoch, this.elapsed);
-      if (id === this.localPlayerId && this.cameraMode === 'first' && player.eliminatedUntil <= nowEpoch) {
+      if (
+        id === this.localPlayerId &&
+        this.cameraMode === 'first' &&
+        !this.orbitCamActive &&
+        player.eliminatedUntil <= nowEpoch
+      ) {
         rig.root.visible = false;
       }
     }
@@ -1028,29 +1325,58 @@ export class CourtroomEngine {
           if (
             pv.state.heldById === this.localPlayerId &&
             this.cameraMode === 'first' &&
+            !this.orbitCamActive &&
             holder.eliminatedUntil <= nowEpoch
           ) {
             this.camera.getWorldDirection(_camForward);
             _camRight.crossVectors(_camForward, this.camera.up).normalize();
             _camUp.crossVectors(_camRight, _camForward).normalize();
-            const bob = Math.sin(this.elapsed * 3.2) * 0.012;
-            pv.group.position
-              .copy(this.camera.position)
-              .addScaledVector(_camForward, 0.56)
-              .addScaledVector(_camRight, 0.27)
-              .addScaledVector(_camUp, -0.21 + bob);
-            pv.group.quaternion.copy(this.camera.quaternion);
-            if (pv.state.kind === 'dynamite') {
-              pv.group.rotateZ(-0.28);
-              pv.group.rotateX(0.35);
+            const bob = Math.sin(this.elapsed * 3.2) * 0.011;
+            const recoilBack = pv.state.kind === 'confetti_cannon' ? this.cannonRecoil * 0.11 : 0;
+            const dropIn = this.equipAnim * 0.14;
+            if (pv.state.kind === 'megaphone' && holder.megaphoneActive) {
+              // Held right up to mouth, hilariously blocking first-person center/lower view!
+              pv.group.position
+                .copy(this.camera.position)
+                .addScaledVector(_camForward, 0.30)
+                .addScaledVector(_camRight, 0.025)
+                .addScaledVector(_camUp, -0.055 + bob * 0.5);
+              pv.group.quaternion.copy(this.camera.quaternion);
+              pv.group.rotateY(Math.PI + 0.06);
+              pv.group.rotateX(0.06);
+            } else {
+              pv.group.position
+                .copy(this.camera.position)
+                .addScaledVector(_camForward, 0.52 - recoilBack)
+                .addScaledVector(_camRight, 0.25)
+                .addScaledVector(_camUp, -0.155 - dropIn + bob);
+              pv.group.quaternion.copy(this.camera.quaternion);
+              if (pv.state.kind === 'dynamite') {
+                pv.group.rotateZ(-0.28);
+                pv.group.rotateX(0.35);
+              } else if (pv.state.kind === 'confetti_cannon') {
+                pv.group.rotateY(Math.PI + 0.06);
+                pv.group.rotateX(-0.08 + this.cannonRecoil * 0.28);
+              } else if (pv.state.kind === 'megaphone') {
+                pv.group.rotateY(Math.PI + 0.14);
+                pv.group.rotateX(-0.18);
+              }
             }
             continue;
           }
-          pv.group.position.set(
-            holder.x + Math.sin(holder.yaw) * 0.62,
-            holder.y + 1.18,
-            holder.z + Math.cos(holder.yaw) * 0.62
-          );
+          if (pv.state.kind === 'megaphone' && holder.megaphoneActive) {
+            pv.group.position.set(
+              holder.x + Math.sin(holder.yaw) * 0.36,
+              holder.y + (holder.seatedSeatId ? 1.38 : 1.56),
+              holder.z + Math.cos(holder.yaw) * 0.36
+            );
+          } else {
+            pv.group.position.set(
+              holder.x + Math.sin(holder.yaw) * 0.62,
+              holder.y + 1.18,
+              holder.z + Math.cos(holder.yaw) * 0.62
+            );
+          }
           pv.group.rotation.set(0, holder.yaw, 0);
           continue;
         }
@@ -1062,6 +1388,14 @@ export class CourtroomEngine {
       _quatTmp.copy(pv.group.quaternion).slerp(pv.targetQuat, lerpF);
       pv.group.quaternion.copy(_quatTmp);
     }
+
+    this.lieDetectorVisual.update(
+      this.lieDetectorState,
+      dt,
+      this.elapsed,
+      nowEpoch,
+      this.hoveredInteractable === 'blue_button'
+    );
 
     this.effects.update(dt, this.elapsed);
     this.renderer.render(this.scene, this.camera);
@@ -1080,6 +1414,7 @@ export class CourtroomEngine {
     this.resizeObserver.disconnect();
     this.cleanupEvents();
     this.clearEntities();
+    this.lieDetectorVisual.dispose();
     this.effects.dispose();
     this.courtroom.disposables.forEach((d) => d.dispose());
     this.textures.dispose();

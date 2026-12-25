@@ -8,7 +8,10 @@ import {
   Users,
 } from 'lucide-react';
 import { CourtDrawer, type DrawerTab } from './components/CourtDrawer';
+import { EmoteWheel } from './components/EmoteWheel';
+import { JudgeActionsWheel } from './components/JudgeActionsWheel';
 import { MainMenu } from './components/MainMenu';
+import { SkinMenu } from './components/SkinMenu';
 import { CourtroomAudio } from './game/audioEngine';
 import { CourtroomEngine } from './game/courtroomEngine';
 import { NetworkClient, type ConnectionState } from './game/networkClient';
@@ -16,6 +19,8 @@ import {
   ACCUSATION_PRESETS,
   ROLE_LABELS,
   type ClientMessage,
+  type EmoteKind,
+  type PlayerSkin,
   type RoomSnapshot,
   type ServerMessage,
   type VerdictRecord,
@@ -52,6 +57,21 @@ export default function App() {
   const [bloodEnabled, setBloodEnabled] = useState(true);
   const [suerTargetId, setSuerTargetId] = useState('');
   const [suerAccusation, setSuerAccusation] = useState('');
+  const [verdictPickerOpen, setVerdictPickerOpen] = useState(false);
+  const [verdictSecondsLeft, setVerdictSecondsLeft] = useState(5);
+  const [emoteWheelOpen, setEmoteWheelOpen] = useState(false);
+  const [skinMenuOpen, setSkinMenuOpen] = useState(false);
+  const [midJoinRoleOpen, setMidJoinRoleOpen] = useState(false);
+  const [judgeActionsOpen, setJudgeActionsOpen] = useState(false);
+  const [judgeTargetPlayerId, setJudgeTargetPlayerId] = useState<string | null>(null);
+  const [furryUnlocked, setFurryUnlocked] = useState(() => {
+    try {
+      return localStorage.getItem('cc_furry_unlocked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [furryToast, setFurryToast] = useState<string | null>(null);
   const snapshotRef = useRef<RoomSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
@@ -90,6 +110,8 @@ export default function App() {
               voice?.connectToPeer(p.id, msg.playerId < p.id);
             }
           }
+          // Mid-round joiners pick between Witness and Judge (2 simple buttons)
+          setMidJoinRoleOpen(Boolean(msg.snapshot.lobbyStarted));
           break;
         }
         case 'snapshot': {
@@ -191,6 +213,14 @@ export default function App() {
           engine?.triggerDynamiteExplosion(msg.x, msg.y, msg.z);
           break;
         }
+        case 'effect:confettiBlast': {
+          engine?.triggerConfettiBlast(msg.x, msg.y, msg.z, msg.dirX, msg.dirY, msg.dirZ);
+          break;
+        }
+        case 'effect:lieDetector': {
+          engine?.triggerLieDetectorEffect(msg.phase);
+          break;
+        }
         case 'effect:clearBlood': {
           engine?.clearBlood();
           break;
@@ -205,6 +235,12 @@ export default function App() {
         }
         case 'effect:witnessCalled': {
           audioRef.current?.playGavel(false);
+          break;
+        }
+        case 'effect:emote': {
+          if (msg.playerId !== playerIdRef.current) {
+            engine?.triggerEmoteSound(msg.emote);
+          }
           break;
         }
         case 'feed:item': {
@@ -275,12 +311,58 @@ export default function App() {
             showTempError('Wait for the Suer to choose a lawsuit first.');
             return;
           }
-          net.send({ type: 'judge:verdict', verdict: 'guilty' });
+          setVerdictSecondsLeft(5);
+          setVerdictPickerOpen(true);
+          engineRef.current?.unlockPointer();
         },
         onGavelClick: () => {
           net.send({ type: 'judge:gavel', intensity: 'heavy' });
         },
+        onBlueButtonClick: () => {
+          audio.unlock();
+          net.send({ type: 'lieDetector:trigger' });
+        },
+        onPlayerClick: (clickedId: string) => {
+          setEmoteWheelOpen(false);
+          setSkinMenuOpen(false);
+          setDrawerOpen(false);
+          setJudgeTargetPlayerId(clickedId);
+          setJudgeActionsOpen(true);
+        },
+        onToggleJudgeActions: () => {
+          setEmoteWheelOpen(false);
+          setSkinMenuOpen(false);
+          setDrawerOpen(false);
+          setJudgeTargetPlayerId(null);
+          setJudgeActionsOpen((v) => !v);
+        },
         onToggleDrawer: () => setDrawerOpen((v) => !v),
+        onToggleEmoteWheel: () => {
+          setSkinMenuOpen(false);
+          setDrawerOpen(false);
+          setJudgeActionsOpen(false);
+          setEmoteWheelOpen((v) => !v);
+        },
+        onToggleSkinMenu: () => {
+          setEmoteWheelOpen(false);
+          setDrawerOpen(false);
+          setJudgeActionsOpen(false);
+          setSkinMenuOpen((v) => !v);
+        },
+        onUnlockFurry: () => {
+          setFurryUnlocked((prev) => {
+            if (!prev) {
+              try {
+                localStorage.setItem('cc_furry_unlocked', '1');
+              } catch {
+                // ignore storage errors
+              }
+              setFurryToast('Secret Furry skin unlocked! Open Skin Menu (Z)');
+              window.setTimeout(() => setFurryToast(null), 4000);
+            }
+            return true;
+          });
+        },
         onPointerLockChange: setPointerLocked,
         onContextLost: () => setWebglLost(true),
       },
@@ -290,7 +372,13 @@ export default function App() {
     engineRef.current = engine;
 
     const onEsc = (e: KeyboardEvent) => {
-      if (e.code === 'Escape') setDrawerOpen(false);
+      if (e.code === 'Escape') {
+        setDrawerOpen(false);
+        setEmoteWheelOpen(false);
+        setSkinMenuOpen(false);
+        setVerdictPickerOpen(false);
+        setJudgeActionsOpen(false);
+      }
     };
     window.addEventListener('keydown', onEsc);
 
@@ -330,6 +418,7 @@ export default function App() {
     setLocalPlayerId(null);
     setSnapshot(null);
     setDrawerOpen(false);
+    setMidJoinRoleOpen(false);
     const url = new URL(window.location.href);
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
@@ -398,11 +487,50 @@ export default function App() {
   );
 
   // Unlock cursor automatically whenever UI overlays open so players can click buttons/forms
+  const anyOverlayOpen =
+    drawerOpen ||
+    showSuerChooser ||
+    verdictPickerOpen ||
+    emoteWheelOpen ||
+    skinMenuOpen ||
+    midJoinRoleOpen ||
+    judgeActionsOpen;
   useEffect(() => {
-    if (drawerOpen || showSuerChooser) {
-      engineRef.current?.unlockPointer();
+    engineRef.current?.setOverlayOpen(anyOverlayOpen);
+    if (!anyOverlayOpen && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
     }
-  }, [drawerOpen, showSuerChooser]);
+  }, [anyOverlayOpen]);
+
+  // 5-second countdown for Judge's red-button verdict choice
+  useEffect(() => {
+    if (!verdictPickerOpen) return;
+    const endAt = Date.now() + 5000;
+    const id = window.setInterval(() => {
+      const left = Math.max(0, (endAt - Date.now()) / 1000);
+      setVerdictSecondsLeft(left);
+      if (left <= 0) {
+        window.clearInterval(id);
+        setVerdictPickerOpen(false);
+      }
+    }, 80);
+    return () => window.clearInterval(id);
+  }, [verdictPickerOpen]);
+
+  const handleChooseVerdict = (verdict: 'guilty' | 'not_guilty') => {
+    setVerdictPickerOpen(false);
+    send({ type: 'judge:verdict', verdict });
+  };
+
+  const handleSelectEmote = (emote: EmoteKind) => {
+    audioRef.current?.unlock();
+    engineRef.current?.triggerEmoteSound(emote);
+    send({ type: 'player:emote', emote });
+  };
+
+  const handleSkinChange = (skin: PlayerSkin) => {
+    send({ type: 'player:skin', skin });
+  };
 
   // Lightweight cooldown clock only while Dynamite is on cooldown
   const dynamiteCooldownUntil = localPlayer?.dynamiteCooldownUntil ?? 0;
@@ -691,7 +819,7 @@ export default function App() {
           )}
 
           {/* Subtle center crosshair dot when mouse is locked */}
-          {pointerLocked && !drawerOpen && !showSuerChooser && (
+          {pointerLocked && !anyOverlayOpen && (
             <div className="fixed inset-0 z-10 flex items-center justify-center pointer-events-none">
               <div
                 className="w-1.5 h-1.5 rounded-full border border-[#140f0c]/80"
@@ -716,6 +844,17 @@ export default function App() {
               className="fixed bottom-3.5 right-4 z-10 flex items-center gap-2.5 rounded-lg border border-[#e6d6bc]/15 px-2.5 py-1.5 text-[11px] text-[#cbbca6] pointer-events-none select-none"
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.78)' }}
             >
+              {localPlayer?.canWalk && (
+                <>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#7ec495] font-semibold">
+                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                      WASD
+                    </kbd>
+                    <span>Free!</span>
+                  </span>
+                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                </>
+              )}
               <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
                   1
@@ -730,6 +869,52 @@ export default function App() {
                 <span className={dynamiteRemainingSec > 0 ? 'text-[#e0936d] font-mono-tabular' : ''}>
                   {dynamiteRemainingSec > 0 ? `TNT ${dynamiteCooldownLabel}` : 'Dynamite'}
                 </span>
+              </span>
+              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                  3
+                </kbd>
+                <span>Confetti</span>
+              </span>
+              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                  4
+                </kbd>
+                <span>Megaphone</span>
+              </span>
+              {localPlayer?.role === 'judge' && (
+                <>
+                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-sky-300 font-semibold">
+                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-sky-400/20 text-sky-200 text-[10px]">
+                      Q
+                    </kbd>
+                    <span>Actions</span>
+                  </span>
+                </>
+              )}
+              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                  B
+                </kbd>
+                <span>Emote</span>
+              </span>
+              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                  Z
+                </kbd>
+                <span>Skin</span>
+              </span>
+              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                  X
+                </kbd>
+                <span>Orbit</span>
               </span>
               <span className="text-[#6b5f52]" aria-hidden="true">·</span>
               <span className="whitespace-nowrap text-[#a89a88]">
@@ -774,6 +959,167 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* 5-second Verdict Picker opened by clicking the physical Red Button */}
+          {verdictPickerOpen && snapshot.activeLawsuit && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
+              style={{ backgroundColor: 'rgba(10, 8, 6, 0.58)' }}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setVerdictPickerOpen(false);
+              }}
+            >
+              <div
+                className="w-full max-w-md rounded-2xl border-2 border-[#d4a24c]/55 p-6 text-center shadow-2xl space-y-4"
+                style={{ backgroundColor: 'rgba(22, 16, 13, 0.96)' }}
+              >
+                <div className="text-[11px] font-bold uppercase tracking-[0.2em] text-[#d4a24c]">
+                  Judge&apos;s Final Verdict
+                </div>
+                <div className="font-display text-2xl font-bold text-[#fff8ef]">
+                  {snapshot.activeLawsuit.defendantName}
+                </div>
+                <div className="text-xs text-[#d6c8b6] italic">
+                  “{snapshot.activeLawsuit.accusation}”
+                </div>
+
+                {/* 5-second countdown bar */}
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-[#d4a24c] transition-[width] duration-75"
+                      style={{ width: `${Math.max(0, Math.min(100, (verdictSecondsLeft / 5) * 100))}%` }}
+                    />
+                  </div>
+                  <div className="text-xs font-mono-tabular text-[#f5efe4]">
+                    {Math.ceil(verdictSecondsLeft)}s remaining
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleChooseVerdict('not_guilty')}
+                    className="rounded-xl bg-[#276b45] hover:bg-[#318556] border-2 border-[#58c488] text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95"
+                  >
+                    NOT GUILTY
+                    <div className="text-[10px] font-normal text-emerald-100/80 mt-0.5">
+                      Free to walk around!
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChooseVerdict('guilty')}
+                    className="rounded-xl bg-[#9c1c1c] hover:bg-[#bd2424] border-2 border-[#f87171] text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95"
+                  >
+                    GUILTY
+                    <div className="text-[10px] font-normal text-red-100/80 mt-0.5">
+                      Explode out of court!
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Mid-Round Join 2-Button Role Picker (Witness or Judge) */}
+          {midJoinRoleOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
+              style={{ backgroundColor: 'rgba(10, 8, 6, 0.72)' }}
+            >
+              <div
+                className="w-full max-w-md rounded-2xl border-2 border-[#d4a24c]/55 p-6 text-center shadow-2xl space-y-4"
+                style={{ backgroundColor: 'rgba(22, 16, 13, 0.97)' }}
+              >
+                <div className="text-[11px] font-bold uppercase tracking-[0.2em] text-[#d4a24c]">
+                  Court Is In Session
+                </div>
+                <div className="font-display text-2xl font-bold text-[#fff8ef]">
+                  Take Your Seat
+                </div>
+                <p className="text-xs text-[#cbbca6]">
+                  Choose how you want to enter this active trial.
+                </p>
+
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      send({ type: 'room:pickMidJoinRole', role: 'witness' });
+                      setMidJoinRoleOpen(false);
+                    }}
+                    className="rounded-xl bg-[#274b36] hover:bg-[#316145] border-2 border-[#6f9c72] text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95"
+                  >
+                    WITNESS
+                    <div className="text-[10px] font-normal text-emerald-100/80 mt-1">
+                      Testify &amp; react in court
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      send({ type: 'room:pickMidJoinRole', role: 'judge' });
+                      setMidJoinRoleOpen(false);
+                    }}
+                    className="rounded-xl bg-[#6e4c1a] hover:bg-[#8a6021] border-2 border-[#d4a24c] text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95"
+                  >
+                    JUDGE
+                    <div className="text-[10px] font-normal text-amber-100/80 mt-1">
+                      Take the bench &amp; gavel
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Secret Furry Unlock Toast */}
+          {furryToast && (
+            <div
+              className="fixed top-28 left-1/2 -translate-x-1/2 z-50 rounded-lg border border-sky-400/60 px-4 py-2 text-xs font-bold text-sky-100 shadow-xl"
+              style={{ backgroundColor: 'rgba(14, 34, 52, 0.95)' }}
+            >
+              🐱 {furryToast}
+            </div>
+          )}
+
+          {/* Emote Wheel (B) */}
+          <EmoteWheel
+            open={emoteWheelOpen}
+            onSelect={handleSelectEmote}
+            onClose={() => setEmoteWheelOpen(false)}
+          />
+
+          {/* Skin Menu (Z) */}
+          <SkinMenu
+            open={skinMenuOpen}
+            skin={localPlayer?.skin ?? { gender: 'boy', hairColor: 'brown', furry: false }}
+            furryUnlocked={furryUnlocked}
+            onChange={handleSkinChange}
+            onClose={() => setSkinMenuOpen(false)}
+          />
+
+          {/* Judge Actions Wheel (Q or Click Player) */}
+          <JudgeActionsWheel
+            open={judgeActionsOpen}
+            preselectedTargetId={judgeTargetPlayerId}
+            players={snapshot.players}
+            judgeId={snapshot.judgeId}
+            plaintiffId={snapshot.activeLawsuit?.plaintiffId ?? null}
+            defendantId={snapshot.activeLawsuit?.defendantId ?? null}
+            lieDetectorActive={Boolean(snapshot.lieDetector?.active)}
+            onStartLieDetector={(targetId) => {
+              send({ type: 'lieDetector:start', targetId });
+            }}
+            onReturnBench={() => {
+              send({ type: 'judge:returnBench' });
+            }}
+            onClose={() => {
+              setJudgeActionsOpen(false);
+              setJudgeTargetPlayerId(null);
+            }}
+          />
 
           {/* Zero bottom action buttons — physical 3D Red Button and Hammer live on the Judge's bench */}
 

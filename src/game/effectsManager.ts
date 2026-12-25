@@ -25,6 +25,11 @@ interface FlyingPaper {
   age: number;
   life: number;
   wobblePhase: number;
+  gravity: number;
+  maxFallSpeed: number;
+  drag: number;
+  swayAmp: number;
+  ownsMaterial?: boolean;
 }
 
 interface SplatterDecal {
@@ -79,8 +84,10 @@ export class CourtroomEffects {
   private flashLight: THREE.PointLight | null = null;
   private flashTimer = 0;
   private paperGeo: THREE.PlaneGeometry;
+  private confettiGeo: THREE.PlaneGeometry;
   private paperMat: THREE.MeshStandardMaterial;
   private goldMat: THREE.MeshStandardMaterial;
+  private confettiMats: THREE.MeshStandardMaterial[] = [];
   private decalGeo: THREE.PlaneGeometry;
   private puffGeo: THREE.SphereGeometry;
   private bloodEnabled = true;
@@ -122,6 +129,7 @@ export class CourtroomEffects {
     this.scene.add(this.dropMesh);
 
     this.paperGeo = new THREE.PlaneGeometry(0.24, 0.31);
+    this.confettiGeo = new THREE.PlaneGeometry(0.085, 0.14);
     this.paperMat = new THREE.MeshStandardMaterial({
       map: textures.paperTexture,
       side: THREE.DoubleSide,
@@ -133,6 +141,16 @@ export class CourtroomEffects {
       roughness: 0.25,
       side: THREE.DoubleSide,
     });
+    const palette = [0xff3b78, 0x38bdf8, 0xfacc15, 0x4ade80, 0xc084fc, 0xf97316, 0xfef08a];
+    this.confettiMats = palette.map(
+      (col) =>
+        new THREE.MeshStandardMaterial({
+          color: col,
+          metalness: 0.35,
+          roughness: 0.28,
+          side: THREE.DoubleSide,
+        })
+    );
     this.decalGeo = new THREE.PlaneGeometry(1, 1);
     this.puffGeo = new THREE.SphereGeometry(0.18, 8, 8);
   }
@@ -308,119 +326,224 @@ export class CourtroomEffects {
   }
 
   public spawnDynamiteExplosion(x: number, y: number, z: number): void {
-    this.shakeAmount = 0.82;
+    this.shakeAmount = 1.45;
 
-    // Intense brief warm blast flash light
+    // Intense blinding blast flash light
     if (!this.flashLight) {
-      this.flashLight = new THREE.PointLight(0xffaa44, 0, 22, 1.4);
+      this.flashLight = new THREE.PointLight(0xffaa44, 0, 34, 1.2);
       this.scene.add(this.flashLight);
     }
-    this.flashLight.position.set(x, Math.max(0.6, y + 0.5), z);
-    this.flashLight.intensity = 65;
-    this.flashTimer = 0.35;
+    this.flashLight.position.set(x, Math.max(0.8, y + 0.7), z);
+    this.flashLight.intensity = 135;
+    this.flashTimer = 0.55;
 
-    // Expanding dust shockwave ring on the floor
-    const ringGeo = new THREE.RingGeometry(0.25, 0.52, 32);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xe6d2b3,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(x, Math.max(0.06, y + 0.08), z);
-    this.scene.add(ring);
-    this.rings.push({ mesh: ring, age: 0, life: 0.55, maxScale: 10.5 });
-
-    // Realistic fiery core + rising dark charcoal smoke plumes (non-graphic!)
-    for (let i = 0; i < 34; i++) {
-      const isFire = i < 12;
-      const isSpark = i >= 12 && i < 22;
-      const mat = new THREE.MeshStandardMaterial({
-        color: isFire ? 0xff9b2f : isSpark ? 0xffdd73 : 0x2f2a27,
-        emissive: isFire ? 0xff4c00 : isSpark ? 0xffa600 : 0x000000,
-        emissiveIntensity: isFire ? 1.8 : isSpark ? 2.4 : 0,
-        roughness: isFire || isSpark ? 0.35 : 0.96,
+    // Triple concentric shockwave rings expanding across the entire courtroom
+    const ringSpecs = [
+      { color: 0xfff0cc, opacity: 0.88, life: 0.42, maxScale: 10.5, inner: 0.25, outer: 0.6 },
+      { color: 0xffa94d, opacity: 0.78, life: 0.58, maxScale: 15.5, inner: 0.22, outer: 0.48 },
+      { color: 0xe6d2b3, opacity: 0.68, life: 0.76, maxScale: 21.0, inner: 0.2, outer: 0.44 },
+    ];
+    for (const spec of ringSpecs) {
+      const ringGeo = new THREE.RingGeometry(spec.inner, spec.outer, 36);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: spec.color,
+        side: THREE.DoubleSide,
         transparent: true,
-        opacity: isFire ? 0.92 : isSpark ? 1.0 : 0.82,
+        opacity: spec.opacity,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(x, Math.max(0.06, y + 0.08), z);
+      this.scene.add(ring);
+      this.rings.push({ mesh: ring, age: 0, life: spec.life, maxScale: spec.maxScale });
+    }
+
+    // 84 intense explosion particles: white-hot core, giant fireballs, high-speed embers, towering smoke
+    for (let i = 0; i < 84; i++) {
+      const isCore = i < 10;
+      const isFire = i >= 10 && i < 34;
+      const isSpark = i >= 34 && i < 62;
+      const mat = new THREE.MeshStandardMaterial({
+        color: isCore ? 0xfff7dd : isFire ? 0xff8a1f : isSpark ? 0xffe066 : 0x26211d,
+        emissive: isCore ? 0xffea9f : isFire ? 0xff4500 : isSpark ? 0xffaa00 : 0x000000,
+        emissiveIntensity: isCore ? 3.4 : isFire ? 2.4 : isSpark ? 2.9 : 0,
+        roughness: isCore || isFire || isSpark ? 0.25 : 0.96,
+        transparent: true,
+        opacity: isCore || isSpark ? 1.0 : isFire ? 0.95 : 0.86,
       });
       const mesh = new THREE.Mesh(this.puffGeo, mat);
       mesh.position.set(
-        x + (Math.random() - 0.5) * 0.55,
-        Math.max(0.18, y + (Math.random() - 0.5) * 0.4),
-        z + (Math.random() - 0.5) * 0.55
+        x + (Math.random() - 0.5) * 0.85,
+        Math.max(0.18, y + (Math.random() - 0.5) * 0.6),
+        z + (Math.random() - 0.5) * 0.85
       );
       const a = Math.random() * Math.PI * 2;
-      if (isSpark) {
-        mesh.scale.setScalar(0.18 + Math.random() * 0.14);
-        const spd = 4.5 + Math.random() * 8.5;
+      if (isCore) {
+        mesh.scale.setScalar(1.3 + Math.random() * 1.1);
+        const spd = 0.6 + Math.random() * 2.2;
         this.puffs.push({
           mesh,
           vx: Math.cos(a) * spd,
-          vy: 3.5 + Math.random() * 7.5,
+          vy: 1.5 + Math.random() * 3.5,
           vz: Math.sin(a) * spd,
-          grow: -0.1,
+          grow: 4.5,
           age: 0,
-          life: 0.7 + Math.random() * 0.5,
-          gravity: 14,
+          life: 0.28 + Math.random() * 0.16,
+          gravity: -3.0,
+        });
+      } else if (isSpark) {
+        mesh.scale.setScalar(0.16 + Math.random() * 0.18);
+        const spd = 6.5 + Math.random() * 13.0;
+        this.puffs.push({
+          mesh,
+          vx: Math.cos(a) * spd,
+          vy: 4.8 + Math.random() * 10.5,
+          vz: Math.sin(a) * spd,
+          grow: -0.08,
+          age: 0,
+          life: 0.9 + Math.random() * 0.7,
+          gravity: 13.5,
         });
       } else if (isFire) {
-        mesh.scale.setScalar(0.9 + Math.random() * 1.1);
-        const spd = 1.2 + Math.random() * 3.8;
+        mesh.scale.setScalar(1.25 + Math.random() * 1.6);
+        const spd = 1.8 + Math.random() * 6.2;
         this.puffs.push({
           mesh,
           vx: Math.cos(a) * spd,
-          vy: 2.2 + Math.random() * 4.5,
+          vy: 3.0 + Math.random() * 6.5,
           vz: Math.sin(a) * spd,
-          grow: 2.6,
+          grow: 3.4,
           age: 0,
-          life: 0.45 + Math.random() * 0.3,
-          gravity: -2.0,
+          life: 0.55 + Math.random() * 0.35,
+          gravity: -2.4,
         });
       } else {
-        mesh.scale.setScalar(1.1 + Math.random() * 1.3);
-        const spd = 0.8 + Math.random() * 3.4;
+        mesh.scale.setScalar(1.5 + Math.random() * 1.8);
+        const spd = 1.2 + Math.random() * 4.8;
         this.puffs.push({
           mesh,
           vx: Math.cos(a) * spd,
-          vy: 1.8 + Math.random() * 3.2,
+          vy: 2.6 + Math.random() * 4.8,
           vz: Math.sin(a) * spd,
-          grow: 2.2,
+          grow: 2.8,
           age: 0,
-          life: 2.2 + Math.random() * 1.6,
-          gravity: -0.9,
+          life: 2.8 + Math.random() * 2.0,
+          gravity: -1.1,
         });
       }
       this.scene.add(mesh);
     }
 
-    // Scorch mark decal on the floor
-    while (this.decals.length >= MAX_DECALS) {
-      const oldest = this.decals.shift()!;
-      this.scene.remove(oldest.mesh);
-      (oldest.mesh.material as THREE.Material).dispose();
+    // Multiple overlapping soot scorch craters on the floor
+    for (let i = 0; i < 4; i++) {
+      while (this.decals.length >= MAX_DECALS) {
+        const oldest = this.decals.shift()!;
+        this.scene.remove(oldest.mesh);
+        (oldest.mesh.material as THREE.Material).dispose();
+      }
+      const tex = this.textures.splatterTextures[Math.floor(Math.random() * this.textures.splatterTextures.length)];
+      const sMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        color: i === 0 ? 0x120e0b : 0x241d17,
+        transparent: true,
+        opacity: i === 0 ? 0.92 : 0.72,
+        roughness: 0.97,
+        metalness: 0.0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -3,
+        polygonOffsetUnits: -3,
+      });
+      const scorch = new THREE.Mesh(this.decalGeo, sMat);
+      const offsetR = i === 0 ? 0 : 0.8 + Math.random() * 1.4;
+      const offsetA = (i / 3) * Math.PI * 2 + Math.random() * 0.5;
+      scorch.position.set(x + Math.cos(offsetA) * offsetR, 0.032 + i * 0.0004, z + Math.sin(offsetA) * offsetR);
+      scorch.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI * 2);
+      const sz = i === 0 ? 4.4 : 2.2 + Math.random() * 1.4;
+      scorch.scale.set(sz, sz, 1);
+      this.scene.add(scorch);
+      this.decals.push({ mesh: scorch, age: 0, maxLife: 30, baseOpacity: sMat.opacity });
     }
-    const tex = this.textures.splatterTextures[Math.floor(Math.random() * this.textures.splatterTextures.length)];
-    const sMat = new THREE.MeshStandardMaterial({
-      map: tex,
-      color: 0x1a1512,
-      transparent: true,
-      opacity: 0.85,
-      roughness: 0.96,
-      metalness: 0.0,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -3,
-      polygonOffsetUnits: -3,
-    });
-    const scorch = new THREE.Mesh(this.decalGeo, sMat);
-    scorch.position.set(x, 0.032, z);
-    scorch.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI * 2);
-    scorch.scale.set(2.9, 2.9, 1);
-    this.scene.add(scorch);
-    this.decals.push({ mesh: scorch, age: 0, maxLife: 28, baseOpacity: 0.85 });
+  }
+
+  public spawnConfettiBlast(
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ): void {
+    this.shakeAmount = Math.max(this.shakeAmount, 0.16);
+    const len = Math.hypot(dirX, dirY, dirZ) || 1;
+    const fx = dirX / len;
+    const fy = dirY / len;
+    const fz = dirZ / len;
+
+    // Brief white pressurized smoke puff at cannon muzzle
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xf7f2ea,
+        roughness: 0.9,
+        transparent: true,
+        opacity: 0.72,
+      });
+      const mesh = new THREE.Mesh(this.puffGeo, mat);
+      mesh.position.set(x + fx * 0.2, y + fy * 0.2, z + fz * 0.2);
+      mesh.scale.setScalar(0.35 + Math.random() * 0.35);
+      this.scene.add(mesh);
+      this.puffs.push({
+        mesh,
+        vx: fx * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5) * 1.4,
+        vy: fy * (2.5 + Math.random() * 2.0) + 0.5 + (Math.random() - 0.5) * 1.0,
+        vz: fz * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5) * 1.4,
+        grow: 1.5,
+        age: 0,
+        life: 0.45 + Math.random() * 0.25,
+        gravity: -0.6,
+      });
+    }
+
+    // 135 colorful confetti ribbons blasted forward, falling slowly & dramatically!
+    for (let i = 0; i < 135; i++) {
+      const mat = this.confettiMats[i % this.confettiMats.length];
+      const mesh = new THREE.Mesh(this.confettiGeo, mat);
+      mesh.scale.setScalar(0.75 + Math.random() * 0.75);
+      mesh.position.set(
+        x + fx * 0.25 + (Math.random() - 0.5) * 0.16,
+        y + fy * 0.25 + (Math.random() - 0.5) * 0.16,
+        z + fz * 0.25 + (Math.random() - 0.5) * 0.16
+      );
+      mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+      this.scene.add(mesh);
+
+      const spreadX = (Math.random() - 0.5) * 0.72;
+      const spreadY = (Math.random() - 0.25) * 0.56 + 0.22;
+      const spreadZ = (Math.random() - 0.5) * 0.72;
+      const speed = 4.2 + Math.random() * 7.8;
+
+      this.papers.push({
+        mesh,
+        vx: (fx + spreadX) * speed,
+        vy: (fy + spreadY) * speed + 1.4,
+        vz: (fz + spreadZ) * speed,
+        rotSpeedX: (Math.random() - 0.5) * 11,
+        rotSpeedY: (Math.random() - 0.5) * 11,
+        age: 0,
+        life: 8.5 + Math.random() * 4.5,
+        wobblePhase: Math.random() * Math.PI * 2,
+        gravity: 1.15,
+        maxFallSpeed: 0.45,
+        drag: 0.935,
+        swayAmp: 0.85,
+      });
+    }
+
+    while (this.papers.length > 260) {
+      const old = this.papers.shift()!;
+      this.scene.remove(old.mesh);
+    }
   }
 
   public spawnPaperBurst(x: number, y: number, z: number, count = 18): void {
@@ -441,9 +564,13 @@ export class CourtroomEffects {
         age: 0,
         life: 6 + Math.random() * 3,
         wobblePhase: Math.random() * Math.PI * 2,
+        gravity: 3.2,
+        maxFallSpeed: 0.85,
+        drag: 0.96,
+        swayAmp: 0.55,
       });
     }
-    while (this.papers.length > 90) {
+    while (this.papers.length > 260) {
       const old = this.papers.shift()!;
       this.scene.remove(old.mesh);
     }
@@ -467,6 +594,10 @@ export class CourtroomEffects {
         age: 0,
         life: 5 + Math.random() * 2,
         wobblePhase: Math.random() * Math.PI * 2,
+        gravity: 2.4,
+        maxFallSpeed: 0.65,
+        drag: 0.955,
+        swayAmp: 0.65,
       });
     }
   }
@@ -535,13 +666,14 @@ export class CourtroomEffects {
         continue;
       }
       if (p.mesh.position.y > 0.03) {
-        p.vy -= 3.2 * dt;
-        p.vy = Math.max(p.vy, -0.85); // Aerodynamic float!
-        p.vx *= 0.96;
-        p.vz *= 0.96;
-        p.mesh.position.x += (p.vx + Math.sin(elapsed * 4 + p.wobblePhase) * 0.6) * dt;
+        p.vy -= p.gravity * dt;
+        p.vy = Math.max(p.vy, -p.maxFallSpeed); // Aerodynamic dramatic slow float!
+        const frameDrag = Math.pow(p.drag, dt * 60);
+        p.vx *= frameDrag;
+        p.vz *= frameDrag;
+        p.mesh.position.x += (p.vx + Math.sin(elapsed * 3.8 + p.wobblePhase) * p.swayAmp) * dt;
         p.mesh.position.y += p.vy * dt;
-        p.mesh.position.z += (p.vz + Math.cos(elapsed * 3.5 + p.wobblePhase) * 0.5) * dt;
+        p.mesh.position.z += (p.vz + Math.cos(elapsed * 3.3 + p.wobblePhase) * p.swayAmp) * dt;
         p.mesh.rotation.x += p.rotSpeedX * dt;
         p.mesh.rotation.y += p.rotSpeedY * dt;
       } else {
@@ -567,7 +699,7 @@ export class CourtroomEffects {
     // Update explosion flash light
     if (this.flashLight && this.flashTimer > 0) {
       this.flashTimer = Math.max(0, this.flashTimer - dt);
-      this.flashLight.intensity = 65 * Math.pow(this.flashTimer / 0.35, 2.2);
+      this.flashLight.intensity = 135 * Math.pow(this.flashTimer / 0.55, 2.2);
     }
 
     // Update shockwave rings
@@ -638,8 +770,10 @@ export class CourtroomEffects {
     this.dropMesh.geometry.dispose();
     this.dropMat.dispose();
     this.paperGeo.dispose();
+    this.confettiGeo.dispose();
     this.paperMat.dispose();
     this.goldMat.dispose();
+    this.confettiMats.forEach((m) => m.dispose());
     this.decalGeo.dispose();
     this.puffGeo.dispose();
   }

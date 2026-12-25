@@ -14,6 +14,25 @@ export type CourtRole =
 
 export type WitnessSide = 'plaintiff' | 'defendant' | 'neutral';
 
+export type EmoteKind = 'cry' | 'laugh' | 'uwu';
+
+export type PlayerGender = 'boy' | 'girl';
+
+export type HairColorOption = 'grey' | 'brown' | 'blond' | 'orange';
+
+export interface PlayerSkin {
+  gender: PlayerGender;
+  hairColor: HairColorOption;
+  furry: boolean;
+}
+
+export const HAIR_COLOR_HEX: Record<HairColorOption, number> = {
+  grey: 0x90959c,
+  brown: 0x5c3820,
+  blond: 0xe6c366,
+  orange: 0xd96b27,
+};
+
 export type EvidencePropKind =
   | 'sandwich'
   | 'briefcase'
@@ -28,6 +47,8 @@ export type PhysicsPropKind =
   | EvidencePropKind
   | 'tomato'
   | 'dynamite'
+  | 'confetti_cannon'
+  | 'megaphone'
   | 'gavel'
   | 'chair'
   | 'paper_stack'
@@ -87,7 +108,26 @@ export interface PlayerState {
   lastSpeechText: string | null;
   lastSpeechUntil: number;
   dynamiteCooldownUntil: number;
+  canWalk: boolean; // True when acquitted (NOT GUILTY) so defendant can stand & walk around freely
+  activeEmote: EmoteKind | null;
+  emoteUntil: number;
+  skin: PlayerSkin;
+  megaphoneActive: boolean;
   joinedAt: number;
+}
+
+export interface LieDetectorState {
+  active: boolean;
+  targetId: string;
+  targetName: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  onDesk: boolean;
+  result: 'truth' | 'lie' | null;
+  rollId: number;
+  testingUntil: number;
 }
 
 export interface EvidenceItem {
@@ -205,6 +245,7 @@ export interface RoomSnapshot {
   objections: ObjectionEvent[];
   props: PhysicsPropState[];
   feed: ChatFeedItem[];
+  lieDetector: LieDetectorState | null;
   serverTime: number;
 }
 
@@ -394,6 +435,7 @@ export type ClientMessage =
   | { type: 'room:join'; roomCode: string; playerName: string }
   | { type: 'room:leave' }
   | { type: 'lobby:start' }
+  | { type: 'room:pickMidJoinRole'; role: 'witness' | 'judge' }
   | { type: 'player:move'; x: number; y: number; z: number; yaw: number; vy: number; isMoving: boolean; isSprinting: boolean }
   | { type: 'player:role'; role: CourtRole; witnessSide?: WitnessSide }
   | { type: 'player:sit'; seatId: string | null }
@@ -419,7 +461,15 @@ export type ClientMessage =
   | { type: 'prop:throw'; dirX: number; dirY: number; dirZ: number; power?: number }
   | { type: 'prop:knock'; propId: string; dirX: number; dirZ: number; power?: number }
   | { type: 'prop:resetAll' }
-  | { type: 'item:equip'; kind: 'tomato' | 'dynamite' }
+  | { type: 'item:equip'; kind: 'tomato' | 'dynamite' | 'confetti_cannon' | 'megaphone' }
+  | { type: 'item:fireConfetti'; dirX: number; dirY: number; dirZ: number }
+  | { type: 'item:toggleMegaphone'; active?: boolean }
+  | { type: 'lieDetector:start'; targetId: string }
+  | { type: 'lieDetector:trigger' }
+  | { type: 'lieDetector:dismiss' }
+  | { type: 'judge:returnBench' }
+  | { type: 'player:emote'; emote: EmoteKind }
+  | { type: 'player:skin'; skin: PlayerSkin }
   | { type: 'player:reenter' }
   | { type: 'rtc:offer'; targetId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:answer'; targetId: string; sdp: RTCSessionDescriptionInit }
@@ -443,10 +493,83 @@ export type ServerMessage =
   | { type: 'effect:paperBurst'; x: number; y: number; z: number }
   | { type: 'effect:tomatoSplash'; x: number; y: number; z: number; nx: number; ny: number; nz: number }
   | { type: 'effect:dynamiteExplosion'; x: number; y: number; z: number }
+  | { type: 'effect:confettiBlast'; x: number; y: number; z: number; dirX: number; dirY: number; dirZ: number }
+  | { type: 'effect:lieDetector'; phase: 'scan' | 'truth' | 'lie'; x: number; y: number; z: number; targetName: string; rollId: number }
   | { type: 'effect:clearBlood' }
   | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number }
   | { type: 'effect:witnessCalled'; witnessId: string; witnessName: string; x: number; y: number; z: number }
+  | { type: 'effect:emote'; playerId: string; emote: EmoteKind; until: number }
   | { type: 'feed:item'; item: ChatFeedItem }
   | { type: 'rtc:offer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:answer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:ice'; fromId: string; candidate: RTCIceCandidateInit };
+
+export function computeLieDetectorPlacement(target: PlayerState): {
+  judgeX: number;
+  judgeY: number;
+  judgeZ: number;
+  judgeYaw: number;
+  machineX: number;
+  machineY: number;
+  machineZ: number;
+  machineYaw: number;
+  onDesk: boolean;
+} {
+  const clampVal = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+  // Seated at Plaintiff or Defendant counsel table (desk top y = 0.80, z = -2.55)
+  if (
+    target.seatedSeatId &&
+    (target.seatedSeatId.startsWith('plaintiff_') || target.seatedSeatId.startsWith('defendant_'))
+  ) {
+    const judgeX = clampVal(target.x, -5.2, 5.2);
+    const judgeY = 0;
+    const judgeZ = -3.45;
+    const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+    const machineX = clampVal(target.x + (target.x < 0 ? 0.56 : -0.56), -5.2, 5.2);
+    const machineY = 0.8;
+    const machineZ = -2.42;
+    const machineYaw = Math.atan2(judgeX - machineX, judgeZ - machineZ);
+    return { judgeX, judgeY, judgeZ, judgeYaw, machineX, machineY, machineZ, machineYaw, onDesk: true };
+  }
+
+  // Seated at Witness Stand
+  if (target.seatedSeatId === 'witness_stand') {
+    const judgeX = -2.85;
+    const judgeY = 0;
+    const judgeZ = -4.55;
+    const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+    const machineX = -2.05;
+    const machineY = 0;
+    const machineZ = -5.75;
+    const machineYaw = Math.atan2(judgeX - machineX, judgeZ - machineZ);
+    return { judgeX, judgeY, judgeZ, judgeYaw, machineX, machineY, machineZ, machineYaw, onDesk: false };
+  }
+
+  // Standing player or gallery pew: stand right in front of them, cart beside them
+  const fwdX = Math.sin(target.yaw);
+  const fwdZ = Math.cos(target.yaw);
+  const judgeX = clampVal(target.x + fwdX * 1.45, COURTROOM_BOUNDS.minX + 0.6, COURTROOM_BOUNDS.maxX - 0.6);
+  const judgeZ = clampVal(target.z + fwdZ * 1.45, COURTROOM_BOUNDS.minZ + 0.6, COURTROOM_BOUNDS.maxZ - 0.6);
+  const judgeY = Math.abs(judgeX) <= 2.6 && judgeZ <= -6.4 ? COURTROOM_BOUNDS.daisY : 0;
+  const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+
+  // Place cart slightly off to target's side (between player and judge)
+  const rightX = Math.cos(target.yaw);
+  const rightZ = -Math.sin(target.yaw);
+  const sideSign = target.x > 4.5 ? -1 : 1;
+  const machineX = clampVal(
+    target.x + rightX * 0.85 * sideSign + fwdX * 0.35,
+    COURTROOM_BOUNDS.minX + 0.6,
+    COURTROOM_BOUNDS.maxX - 0.6
+  );
+  const machineZ = clampVal(
+    target.z + rightZ * 0.85 * sideSign + fwdZ * 0.35,
+    COURTROOM_BOUNDS.minZ + 0.6,
+    COURTROOM_BOUNDS.maxZ - 0.6
+  );
+  const machineY = 0;
+  const machineYaw = Math.atan2(judgeX - machineX, judgeZ - machineZ);
+
+  return { judgeX, judgeY, judgeZ, judgeYaw, machineX, machineY, machineZ, machineYaw, onDesk: false };
+}
