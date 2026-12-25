@@ -30,6 +30,7 @@ export interface CharacterRig {
   girlPonytailR: THREE.Group;
   furryExtras: THREE.Group;
   furryTail: THREE.Group;
+  magnetRig: THREE.Group;
   faceMat: THREE.MeshBasicMaterial;
   faceCanvas: HTMLCanvasElement;
   faceTex: THREE.CanvasTexture;
@@ -653,6 +654,48 @@ export function createCharacterRig(player: PlayerState, contactShadow: THREE.Tex
   nameSprite.renderOrder = 10;
   root.add(nameSprite);
 
+  // Cartoon Ceiling Horseshoe Magnet + Tractor Beam (visible when suspended by Judge!)
+  const magnetRig = new THREE.Group();
+  magnetRig.position.set(0, 2.25, 0);
+  magnetRig.visible = player.magnetSuspended;
+  root.add(magnetRig);
+
+  const magRedMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.3, metalness: 0.35 });
+  const magTipMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.22, metalness: 0.85 });
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: 0xa855f7,
+    transparent: true,
+    opacity: 0.26,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const ringHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.65,
+    side: THREE.DoubleSide,
+  });
+
+  const magArch = new THREE.Mesh(track(new THREE.TorusGeometry(0.24, 0.068, 12, 22, Math.PI)), magRedMat);
+  magArch.position.set(0, 0.48, 0);
+  magnetRig.add(magArch);
+  for (const sx of [-0.24, 0.24]) {
+    const leg = new THREE.Mesh(track(new THREE.CylinderGeometry(0.068, 0.068, 0.22, 12)), magRedMat);
+    leg.position.set(sx, 0.37, 0);
+    magnetRig.add(leg);
+    const tip = new THREE.Mesh(track(new THREE.CylinderGeometry(0.072, 0.072, 0.12, 12)), magTipMat);
+    tip.position.set(sx, 0.21, 0);
+    magnetRig.add(tip);
+  }
+  const tractorCone = new THREE.Mesh(track(new THREE.ConeGeometry(0.58, 2.15, 20, 1, true)), beamMat);
+  tractorCone.position.set(0, -0.95, 0);
+  magnetRig.add(tractorCone);
+  const beamHalo = new THREE.Mesh(track(new THREE.RingGeometry(0.32, 0.42, 24)), ringHaloMat);
+  beamHalo.rotation.x = Math.PI / 2;
+  beamHalo.position.set(0, -0.15, 0);
+  beamHalo.name = 'magnetHalo';
+  magnetRig.add(beamHalo);
+
   // Speech Bubble Sprite
   const speechCanvas = document.createElement('canvas');
   speechCanvas.width = 440;
@@ -690,6 +733,7 @@ export function createCharacterRig(player: PlayerState, contactShadow: THREE.Tex
     girlPonytailR,
     furryExtras,
     furryTail,
+    magnetRig,
     faceMat,
     faceCanvas,
     faceTex,
@@ -879,6 +923,38 @@ export function animateCharacterRig(
   const objecting = Boolean(rig.lastSpeechText && rig.lastSpeechText.startsWith('OBJECTION'));
   if (objecting) {
     rig.rightArm.rotation.x = -2.25;
+  }
+
+  rig.magnetRig.visible = Boolean(player.magnetSuspended);
+  if (player.magnetSuspended) {
+    // Floating spinning near the ceiling chandelier with cartoon horseshoe magnet overhead!
+    const bob = Math.sin(elapsed * 2.8) * 0.14;
+    rig.bodyGroup.position.y = bob;
+    rig.bodyGroup.rotation.y = (rig.bodyGroup.rotation.y + dt * 2.4) % (Math.PI * 2);
+    rig.bodyGroup.rotation.z = Math.sin(elapsed * 3.1) * 0.22;
+    rig.bodyGroup.rotation.x = Math.cos(elapsed * 2.4) * 0.16;
+    rig.headGroup.rotation.z = Math.sin(elapsed * 6.5) * 0.25;
+    rig.leftArm.rotation.x = -2.35 + Math.sin(elapsed * 9.5) * 0.45;
+    rig.rightArm.rotation.x = -2.35 - Math.sin(elapsed * 9.5) * 0.45;
+    rig.leftLeg.rotation.x = Math.sin(elapsed * 11) * 0.55;
+    rig.rightLeg.rotation.x = -Math.sin(elapsed * 11) * 0.55;
+    rig.magnetRig.rotation.y = -elapsed * 1.8;
+    const halo = rig.magnetRig.getObjectByName('magnetHalo');
+    if (halo) {
+      halo.position.y = -0.18 - Math.abs(Math.sin(elapsed * 5)) * 0.55;
+    }
+    const ringMat = rig.speakingRing.material as THREE.MeshBasicMaterial;
+    ringMat.opacity = THREE.MathUtils.damp(ringMat.opacity, 0, 10, dt);
+    return;
+  }
+
+  // Smoothly settle yaw back to 0 after dropping from magnet
+  if (Math.abs(rig.bodyGroup.rotation.y) > 0.005) {
+    let ry = rig.bodyGroup.rotation.y;
+    if (ry > Math.PI) ry -= Math.PI * 2;
+    rig.bodyGroup.rotation.y = THREE.MathUtils.damp(ry, 0, 12, dt);
+  } else {
+    rig.bodyGroup.rotation.y = 0;
   }
 
   const prevY = rig.bodyGroup.position.y;

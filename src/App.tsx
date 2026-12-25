@@ -34,6 +34,7 @@ export default function App() {
   const voiceRef = useRef<VoiceChatManager | null>(null);
   const audioRef = useRef<CourtroomAudio | null>(null);
   const playerIdRef = useRef<string | null>(null);
+  const primaryPlayerIdRef = useRef<string | null>(null);
 
   const [connState, setConnState] = useState<ConnectionState>('connecting');
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
@@ -91,6 +92,7 @@ export default function App() {
 
       switch (msg.type) {
         case 'welcome': {
+          primaryPlayerIdRef.current = msg.playerId;
           playerIdRef.current = msg.playerId;
           setLocalPlayerId(msg.playerId);
           setSnapshot(msg.snapshot);
@@ -101,12 +103,20 @@ export default function App() {
           const url = new URL(window.location.href);
           url.searchParams.set('room', msg.snapshot.roomCode);
           window.history.replaceState({}, '', url.toString());
-          // Always enable MIC 24/7 immediately upon entering the courtroom!
-          voice?.setMode('open');
-          window.setTimeout(() => setMicError(voice?.micError ?? null), 600);
-          // Connect WebRTC audio peers already in room (deterministic offerer: lower ID creates offer)
+          const hasLocalPuppets = msg.snapshot.players.filter((p) => (p.ownerId ?? p.id) === msg.playerId).length > 1;
+          const aloneInRoom = msg.snapshot.players.every((p) => (p.ownerId ?? p.id) === msg.playerId);
+          if (aloneInRoom && hasLocalPuppets) {
+            voice?.setSoloMuted(true);
+            setMicError(null);
+          } else {
+            // Always enable MIC 24/7 immediately upon entering multiplayer!
+            voice?.setSoloMuted(false);
+            voice?.setMode('open');
+            window.setTimeout(() => setMicError(voice?.micError ?? null), 600);
+          }
+          // Connect WebRTC audio peers already in room (skip local solo puppets)
           for (const p of msg.snapshot.players) {
-            if (p.id !== msg.playerId) {
+            if (p.id !== msg.playerId && (p.ownerId ?? p.id) !== msg.playerId) {
               voice?.connectToPeer(p.id, msg.playerId < p.id);
             }
           }
@@ -130,8 +140,12 @@ export default function App() {
             if (prev.players.some((p) => p.id === msg.player.id)) return prev;
             return { ...prev, players: [...prev.players, msg.player] };
           });
-          if (playerIdRef.current && msg.player.id !== playerIdRef.current) {
-            voice?.connectToPeer(msg.player.id, playerIdRef.current < msg.player.id);
+          if (
+            primaryPlayerIdRef.current &&
+            msg.player.id !== primaryPlayerIdRef.current &&
+            (msg.player.ownerId ?? msg.player.id) !== primaryPlayerIdRef.current
+          ) {
+            voice?.connectToPeer(msg.player.id, primaryPlayerIdRef.current < msg.player.id);
           }
           break;
         }
@@ -221,6 +235,10 @@ export default function App() {
           engine?.triggerLieDetectorEffect(msg.phase);
           break;
         }
+        case 'effect:magnet': {
+          engine?.triggerMagnetEffect(msg.active);
+          break;
+        }
         case 'effect:clearBlood': {
           engine?.clearBlood();
           break;
@@ -249,6 +267,14 @@ export default function App() {
             if (prev.feed.some((f) => f.id === msg.item.id)) return prev;
             return { ...prev, feed: [msg.item, ...prev.feed].slice(0, 60) };
           });
+          break;
+        }
+        case 'local:switched': {
+          playerIdRef.current = msg.playerId;
+          setLocalPlayerId(msg.playerId);
+          engine?.setActiveLocalPlayerId(msg.playerId);
+          setJudgeActionsOpen(false);
+          setJudgeTargetPlayerId(null);
           break;
         }
         case 'rtc:offer':
@@ -363,6 +389,33 @@ export default function App() {
             return true;
           });
         },
+        onAddLocalPlayer: () => {
+          const snap = snapshotRef.current;
+          const primaryId = primaryPlayerIdRef.current;
+          if (!snap || !primaryId) return;
+          const hasRemote = snap.players.some((p) => (p.ownerId ?? p.id) !== primaryId);
+          if (hasRemote) {
+            showTempError('Solo local players (L) can only be added when you are alone.');
+            return;
+          }
+          voiceRef.current?.setSoloMuted(true);
+          setMicError(null);
+          net.send({ type: 'local:add' });
+        },
+        onSwitchLocalPlayer: (dir: -1 | 1) => {
+          const snap = snapshotRef.current;
+          const primaryId = primaryPlayerIdRef.current;
+          if (!snap || !primaryId) return;
+          const owned = snap.players.filter((p) => (p.ownerId ?? p.id) === primaryId);
+          if (owned.length <= 1) return;
+          const currIdx = owned.findIndex((p) => p.id === playerIdRef.current);
+          const safeIdx = currIdx >= 0 ? currIdx : 0;
+          const nextIdx = (safeIdx + dir + owned.length) % owned.length;
+          const next = owned[nextIdx];
+          if (next) {
+            net.send({ type: 'local:switch', targetId: next.id });
+          }
+        },
         onPointerLockChange: setPointerLocked,
         onContextLost: () => setWebglLost(true),
       },
@@ -414,6 +467,7 @@ export default function App() {
     voiceRef.current = vc;
     engineRef.current?.setVoiceChat(vc);
     engineRef.current?.setInRoom(false, null);
+    primaryPlayerIdRef.current = null;
     playerIdRef.current = null;
     setLocalPlayerId(null);
     setSnapshot(null);
@@ -470,13 +524,27 @@ export default function App() {
   };
 
   const inRoom = Boolean(snapshot && localPlayerId);
+  const primaryId = primaryPlayerIdRef.current;
+  const ownedLocalPlayers =
+    snapshot?.players.filter((p) => (p.ownerId ?? p.id) === primaryId) ?? [];
+  const isAlone = Boolean(
+    snapshot && primaryId && snapshot.players.every((p) => (p.ownerId ?? p.id) === primaryId)
+  );
+  const isSoloMode = Boolean(snapshot && isAlone && ownedLocalPlayers.length > 1);
+  const activeLocalIdx = ownedLocalPlayers.findIndex((p) => p.id === localPlayerId);
+
   const localPlayer = snapshot?.players.find((p) => p.id === localPlayerId) ?? null;
-  const isHost = Boolean(snapshot && localPlayerId && snapshot.hostId === localPlayerId);
+  const isHost = Boolean(
+    snapshot && primaryId && (snapshot.hostId === primaryId || snapshot.hostId === localPlayerId)
+  );
   const isSuer = Boolean(snapshot && localPlayerId && snapshot.suerId === localPlayerId);
   const hostName = snapshot?.players.find((p) => p.id === snapshot.hostId)?.name ?? 'Host';
   const suerName = snapshot?.players.find((p) => p.id === snapshot.suerId)?.name ?? 'the Suer';
+  const suerOwnedLocally = Boolean(
+    snapshot?.suerId && ownedLocalPlayers.some((p) => p.id === snapshot.suerId)
+  );
   const suerTargets =
-    snapshot?.players.filter((p) => p.id !== localPlayerId && p.id !== snapshot.judgeId) ?? [];
+    snapshot?.players.filter((p) => p.id !== localPlayerId) ?? [];
   const selectedSuerTarget =
     suerTargetId && suerTargets.some((p) => p.id === suerTargetId)
       ? suerTargetId
@@ -485,6 +553,14 @@ export default function App() {
   const showSuerChooser = Boolean(
     snapshot && snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen
   );
+
+  // Mute all voices & mic automatically in Solo Mode so you never hear yourself
+  useEffect(() => {
+    voiceRef.current?.setSoloMuted(isSoloMode);
+    if (isSoloMode) {
+      setMicError(null);
+    }
+  }, [isSoloMode]);
 
   // Unlock cursor automatically whenever UI overlays open so players can click buttons/forms
   const anyOverlayOpen =
@@ -613,8 +689,17 @@ export default function App() {
               <>
                 <span className="text-[#6b5f52]" aria-hidden="true">·</span>
                 <span className="text-[#cbbca6] whitespace-nowrap">
+                  {isSoloMode ? `${localPlayer.name} · ` : ''}
                   {ROLE_LABELS[localPlayer.role]}
                   {!localPlayer.seatedSeatId ? ' (Standing)' : ''}
+                </span>
+              </>
+            )}
+            {isSoloMode && (
+              <>
+                <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-[#7ec495] font-medium whitespace-nowrap">
+                  Solo {activeLocalIdx + 1}/{ownedLocalPlayers.length} (Voices Off)
                 </span>
               </>
             )}
@@ -725,6 +810,11 @@ export default function App() {
                       {snapshot.players.length}/3
                     </span>{' '}
                     min players
+                    {isAlone && snapshot.players.length < 3 && (
+                      <span className="text-[#9cc9ab] ml-1.5">
+                        · Press <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">L</kbd> for Solo (+1)
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"
@@ -754,7 +844,8 @@ export default function App() {
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
             >
               Waiting for <span className="text-[#d4a24c] font-semibold">{suerName}</span> to choose
-              the lawsuit…
+              the lawsuit
+              {isSoloMode && suerOwnedLocally ? ' · Press < or > to switch to them' : '…'}
             </div>
           )}
 
@@ -916,6 +1007,28 @@ export default function App() {
                 </kbd>
                 <span>Orbit</span>
               </span>
+              {isAlone && (
+                <>
+                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#9cc9ab]">
+                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                      L
+                    </kbd>
+                    <span>+1 Local</span>
+                  </span>
+                </>
+              )}
+              {isSoloMode && (
+                <>
+                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#9cc9ab]">
+                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
+                      &lt; &gt;
+                    </kbd>
+                    <span>Switch</span>
+                  </span>
+                </>
+              )}
               <span className="text-[#6b5f52]" aria-hidden="true">·</span>
               <span className="whitespace-nowrap text-[#a89a88]">
                 {pointerLocked ? 'MMB unlock' : 'Click lock'}
@@ -1111,6 +1224,9 @@ export default function App() {
             lieDetectorActive={Boolean(snapshot.lieDetector?.active)}
             onStartLieDetector={(targetId) => {
               send({ type: 'lieDetector:start', targetId });
+            }}
+            onToggleMagnet={(targetId) => {
+              send({ type: 'judge:toggleMagnet', targetId });
             }}
             onReturnBench={() => {
               send({ type: 'judge:returnBench' });

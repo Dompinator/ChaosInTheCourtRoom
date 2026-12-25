@@ -33,6 +33,7 @@ export class VoiceChatManager {
   private voiceVolume = 1.0;
   private localSpeaking = false;
   private lastVoiceEmit = 0;
+  private soloMuted = false;
   public micError: string | null = null;
   public micActive = false;
   private onSpeakingChange: (speaking: boolean, level: number) => void;
@@ -48,6 +49,7 @@ export class VoiceChatManager {
   }
 
   public async enableMic(): Promise<boolean> {
+    if (this.soloMuted) return false;
     if (this.localStream) {
       this.applyMicEnabledState();
       return true;
@@ -90,7 +92,36 @@ export class VoiceChatManager {
     }
   }
 
+  public setSoloMuted(muted: boolean): void {
+    if (this.soloMuted === muted) return;
+    this.soloMuted = muted;
+    if (muted) {
+      this.micActive = false;
+      this.micError = null;
+      if (this.localStream) {
+        this.localStream.getTracks().forEach((t) => t.stop());
+        this.localStream = null;
+      }
+      this.analyser = null;
+      for (const p of this.peers.values()) {
+        if (p.gain) p.gain.gain.value = 0;
+        if (p.audioEl) p.audioEl.muted = true;
+      }
+      if (this.localSpeaking) {
+        this.localSpeaking = false;
+        this.onSpeakingChange(false, 0);
+      }
+    } else {
+      for (const p of this.peers.values()) {
+        if (p.gain) p.gain.gain.value = this.voiceVolume;
+        if (p.audioEl && !p.panner) p.audioEl.muted = false;
+      }
+      this.setMode('open');
+    }
+  }
+
   public setMode(_mode: VoiceMode): void {
+    if (this.soloMuted) return;
     // Mic is always ON 24/7 by design.
     this.mode = 'open';
     this.pttHeld = true;
@@ -101,6 +132,7 @@ export class VoiceChatManager {
   }
 
   public setPttHeld(_held: boolean): void {
+    if (this.soloMuted) return;
     // Always open mic 24/7.
     this.pttHeld = true;
     this.applyMicEnabledState();
@@ -109,15 +141,15 @@ export class VoiceChatManager {
   public setVolume(v: number): void {
     this.voiceVolume = Math.max(0, Math.min(1.6, v));
     for (const p of this.peers.values()) {
-      if (p.gain) p.gain.gain.value = this.voiceVolume;
+      if (p.gain) p.gain.gain.value = this.soloMuted ? 0 : this.voiceVolume;
     }
   }
 
   private applyMicEnabledState(): void {
-    // Keep every audio track continuously live 24/7
+    // Keep every audio track continuously live 24/7 unless muted for solo mode
     if (this.localStream) {
       for (const track of this.localStream.getAudioTracks()) {
-        track.enabled = true;
+        track.enabled = !this.soloMuted;
       }
     }
   }
@@ -183,7 +215,7 @@ export class VoiceChatManager {
         panner.rolloffFactor = 1.95;
 
         const gain = ctx.createGain();
-        gain.gain.value = this.voiceVolume;
+        gain.gain.value = this.soloMuted ? 0 : this.voiceVolume;
 
         source.connect(panner);
         panner.connect(gain);
@@ -305,7 +337,7 @@ export class VoiceChatManager {
       }
     }
     if (entry.gain) {
-      if (mutedByJudge) {
+      if (this.soloMuted || mutedByJudge) {
         entry.gain.gain.value = 0;
       } else if (megaphoneActive) {
         entry.gain.gain.value = Math.min(3.6, Math.max(1.85, this.voiceVolume * 2.75));
@@ -316,7 +348,7 @@ export class VoiceChatManager {
   }
 
   public sampleLocalMic(now: number): void {
-    if (!this.analyser || !this.localStream) return;
+    if (this.soloMuted || !this.analyser || !this.localStream) return;
     const trackEnabled = this.localStream.getAudioTracks().some((t) => t.enabled);
     if (!trackEnabled) return;
 

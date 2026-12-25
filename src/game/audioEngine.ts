@@ -684,6 +684,57 @@ export class CourtroomAudio {
     });
   }
 
+  /**
+   * Comedic sci-fi tractor-beam zap up or power-down release drop for the Ceiling Magnet.
+   */
+  public playMagnetZap(active: boolean): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const lfo = ctx.createOscillator();
+      const lfoG = ctx.createGain();
+      const g = ctx.createGain();
+
+      osc.type = 'sawtooth';
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2100;
+
+      if (active) {
+        osc.frequency.setValueAtTime(175, t);
+        osc.frequency.exponentialRampToValueAtTime(860, t + 0.45);
+        osc.frequency.exponentialRampToValueAtTime(640, t + 0.62);
+      } else {
+        osc.frequency.setValueAtTime(740, t);
+        osc.frequency.exponentialRampToValueAtTime(82, t + 0.36);
+      }
+
+      lfo.type = 'sine';
+      lfo.frequency.value = active ? 22 : 14;
+      lfoG.gain.value = 48;
+      lfo.connect(lfoG);
+      lfoG.connect(osc.frequency);
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.36, t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, t + (active ? 0.65 : 0.42));
+
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(out);
+      g.connect(rev);
+      osc.start(t);
+      lfo.start(t);
+      osc.stop(t + 0.68);
+      lfo.stop(t + 0.68);
+
+      if (!active) {
+        // Soft cartoonish seat thud on landing
+        this.playNoiseBurst(t + 0.3, 0.08, 420, 0.9, 0.55, true);
+      }
+    });
+  }
+
   private playNoiseBurst(
     startTime: number,
     duration: number,

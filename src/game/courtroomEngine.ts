@@ -30,6 +30,8 @@ export interface EngineCallbacks {
   onToggleEmoteWheel?: () => void;
   onToggleSkinMenu?: () => void;
   onUnlockFurry?: () => void;
+  onAddLocalPlayer?: () => void;
+  onSwitchLocalPlayer?: (dir: -1 | 1) => void;
   onPointerLockChange?: (locked: boolean) => void;
   onContextLost?: () => void;
 }
@@ -235,6 +237,21 @@ export class CourtroomEngine {
     }
   }
 
+  public setActiveLocalPlayerId(playerId: string): void {
+    if (!playerId || this.localPlayerId === playerId) return;
+    this.localPlayerId = playerId;
+    this.lastHeldId = null;
+    const p = this.players.get(playerId);
+    if (p) {
+      this.camYaw = p.yaw + Math.PI;
+      this.camPitch = p.seatedSeatId === 'judge_throne' ? -0.22 : -0.08;
+      this.camInitialized = true;
+      if (this.orbitCamActive) {
+        this.orbitCamYaw = p.yaw;
+      }
+    }
+  }
+
   public setOverlayOpen(open: boolean): void {
     this.overlayOpen = open;
     if (open) {
@@ -352,6 +369,7 @@ export class CourtroomEngine {
         existing.emoteUntil = player.emoteUntil;
         existing.skin = player.skin;
         existing.megaphoneActive = player.megaphoneActive;
+        existing.magnetSuspended = player.magnetSuspended;
         existing.heldPropId = player.heldPropId;
         existing.dynamiteCooldownUntil = player.dynamiteCooldownUntil;
         existing.isRagdoll = player.isRagdoll;
@@ -545,6 +563,10 @@ export class CourtroomEngine {
     } else {
       this.audio.playLieDetectorResult(phase);
     }
+  }
+
+  public triggerMagnetEffect(active: boolean): void {
+    this.audio.playMagnetZap(active);
   }
 
   public clearBlood(): void {
@@ -914,6 +936,12 @@ export class CourtroomEngine {
         } else {
           this.triggerKnock();
         }
+      } else if (code === 'KeyL' && !e.repeat) {
+        this.callbacks.onAddLocalPlayer?.();
+      } else if ((code === 'Comma' || e.key === ',' || e.key === '<') && !e.repeat) {
+        this.callbacks.onSwitchLocalPlayer?.(-1);
+      } else if ((code === 'Period' || e.key === '.' || e.key === '>') && !e.repeat) {
+        this.callbacks.onSwitchLocalPlayer?.(1);
       } else if (code === 'Tab') {
         e.preventDefault();
         this.callbacks.onToggleDrawer();
@@ -1060,7 +1088,9 @@ export class CourtroomEngine {
         }
       } else {
         this.nearestProp = this.findNearestProp(local, 2.25, false);
-        if (this.nearestProp) {
+        if (local.magnetSuspended) {
+          this.setPrompt('🧲 Trapped in the Judge’s Ceiling Magnet! Waiting for release...');
+        } else if (this.nearestProp) {
           this.setPrompt(`E · Pick up ${this.nearestProp.state.label}   |   Q · Knock over`);
         } else if (this.orbitCamActive) {
           this.setPrompt('Orbit Camera · Move/drag mouse to rotate · Press X to exit');
@@ -1281,6 +1311,10 @@ export class CourtroomEngine {
       if (!rig) continue;
 
       if (id === this.localPlayerId) {
+        rig.currentX = player.x;
+        rig.currentY = player.y;
+        rig.currentZ = player.z;
+        rig.currentYaw = player.yaw;
         rig.root.position.set(player.x, player.y, player.z);
         rig.root.rotation.y = player.yaw;
       } else {

@@ -10,9 +10,13 @@ interface JudgeActionsWheelProps {
   defendantId: string | null;
   lieDetectorActive: boolean;
   onStartLieDetector: (targetId: string) => void;
+  onToggleMagnet: (targetId: string) => void;
   onReturnBench: () => void;
   onClose: () => void;
 }
+
+const isMagnetEligible = (p: PlayerState): boolean =>
+  p.role === 'witness' || p.role === 'lawyer_plaintiff' || p.role === 'lawyer_defendant';
 
 export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   open,
@@ -23,10 +27,11 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   defendantId,
   lieDetectorActive,
   onStartLieDetector,
+  onToggleMagnet,
   onReturnBench,
   onClose,
 }) => {
-  const [step, setStep] = useState<'actions' | 'pick_player'>('actions');
+  const [step, setStep] = useState<'actions' | 'pick_lie' | 'pick_magnet'>('actions');
 
   useEffect(() => {
     if (open) {
@@ -50,7 +55,6 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   if (!open) return null;
 
   const nonJudgePlayers = players.filter((p) => p.id !== judgeId);
-  // Prioritize Plaintiff & Defendant first so the 2 main player option buttons are the trial leads
   const sortedTargets = [...nonJudgePlayers].sort((a, b) => {
     const score = (p: PlayerState) =>
       p.id === defendantId ? 0 : p.id === plaintiffId ? 1 : p.role === 'witness' ? 2 : 3;
@@ -58,9 +62,13 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   });
   const primaryTwo = sortedTargets.slice(0, 2);
   const extraPlayers = sortedTargets.slice(2);
+  const magnetTargets = nonJudgePlayers.filter(isMagnetEligible);
+  const floatingCount = magnetTargets.filter((p) => p.magnetSuspended).length;
+
   const clickedPlayer = preselectedTargetId
     ? nonJudgePlayers.find((p) => p.id === preselectedTargetId) ?? null
     : null;
+  const clickedEligibleForMagnet = clickedPlayer ? isMagnetEligible(clickedPlayer) : false;
 
   return (
     <div
@@ -72,8 +80,8 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
       }}
     >
       {clickedPlayer ? (
-        /* Target-clicked wheel (Judge unlocked mouse & clicked directly on a player in 3D) */
-        <div className="relative w-[320px] h-[320px] select-none flex items-center justify-center">
+        /* Free-mouse clicked player wheel: Lie Detector + Ceiling Magnet toggle */
+        <div className="relative w-[340px] h-[340px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -97,16 +105,19 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             <span className="text-xs font-extrabold text-white truncate max-w-[88px] mt-0.5">
               {clickedPlayer.name}
             </span>
-            <span className="text-[9px] text-amber-100/50 mt-1">ESC Close</span>
+            <span className="text-[9px] text-amber-100/50 mt-1">
+              {ROLE_LABELS[clickedPlayer.role]}
+            </span>
           </button>
 
+          {/* Top: Lie Detector Test */}
           <button
             type="button"
             onClick={() => {
               onStartLieDetector(clickedPlayer.id);
               onClose();
             }}
-            className="absolute top-4 left-1/2 -translate-x-1/2 w-[132px] h-[94px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-1 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-3 left-1/2 -translate-x-1/2 w-[142px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
             <span className="text-2xl leading-none">📈</span>
             <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
@@ -114,10 +125,38 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             </span>
             <span className="text-[10px] text-sky-200/80">TP &amp; Test</span>
           </button>
+
+          {/* Bottom: Ceiling Magnet (Lawyers & Witnesses only) */}
+          {clickedEligibleForMagnet ? (
+            <button
+              type="button"
+              onClick={() => {
+                onToggleMagnet(clickedPlayer.id);
+                onClose();
+              }}
+              className={`absolute bottom-3 left-1/2 -translate-x-1/2 w-[156px] h-[90px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+                clickedPlayer.magnetSuspended
+                  ? 'border-emerald-400 bg-[#0d3324] hover:bg-[#144b35]'
+                  : 'border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757]'
+              }`}
+            >
+              <span className="text-2xl leading-none">🧲</span>
+              <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
+                {clickedPlayer.magnetSuspended ? 'Release Magnet' : 'Ceiling Magnet'}
+              </span>
+              <span className="text-[10px] text-white/75">
+                {clickedPlayer.magnetSuspended ? 'Drop back to seat' : 'Float near ceiling!'}
+              </span>
+            </button>
+          ) : (
+            <div className="absolute bottom-5 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-xl border border-white/15 bg-black/60 text-[10px] text-amber-100/65 whitespace-nowrap">
+              🧲 Magnet: Lawyers &amp; Witnesses only
+            </div>
+          )}
         </div>
       ) : step === 'actions' ? (
         /* Q Actions Wheel for Judge */
-        <div className="relative w-[340px] h-[340px] select-none flex items-center justify-center">
+        <div className="relative w-[360px] h-[360px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -142,17 +181,33 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             <span className="mt-1 text-[10px] text-amber-100/55">ESC / Q</span>
           </button>
 
+          {/* Action 1: Lie Detector */}
           <button
             type="button"
             disabled={nonJudgePlayers.length === 0}
-            onClick={() => setStep('pick_player')}
-            className="absolute top-4 left-1/2 -translate-x-1/2 w-[142px] h-[96px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-1 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            onClick={() => setStep('pick_lie')}
+            className="absolute top-5 left-4 w-[144px] h-[94px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
             <span className="text-2xl leading-none">📈</span>
             <span className="text-xs font-extrabold tracking-wide text-white">
               LIE DETECTOR
             </span>
             <span className="text-[10px] text-sky-200/80">Choose suspect</span>
+          </button>
+
+          {/* Action 2: Ceiling Magnet */}
+          <button
+            type="button"
+            onClick={() => setStep('pick_magnet')}
+            className="absolute top-5 right-4 w-[144px] h-[94px] rounded-2xl border-2 border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-2xl leading-none">🧲</span>
+            <span className="text-xs font-extrabold tracking-wide text-white">
+              CEILING MAGNET
+            </span>
+            <span className="text-[10px] text-fuchsia-200/85">
+              {floatingCount > 0 ? `${floatingCount} floating — release!` : 'Lawyers & Witnesses'}
+            </span>
           </button>
 
           {lieDetectorActive && (
@@ -168,8 +223,8 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             </button>
           )}
         </div>
-      ) : (
-        /* Step 2 after choosing LIE DETECTOR: 2 player option buttons with in-game names */
+      ) : step === 'pick_lie' ? (
+        /* Step 2A: Lie Detector Player Picker */
         <div
           className="w-full max-w-md rounded-2xl border-2 border-sky-400/55 p-6 text-center shadow-2xl space-y-4 select-none"
           style={{ backgroundColor: 'rgba(18, 22, 28, 0.97)' }}
@@ -244,6 +299,65 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                 </div>
               )}
             </>
+          )}
+        </div>
+      ) : (
+        /* Step 2B: Ceiling Magnet Picker (Lawyers & Witnesses only) */
+        <div
+          className="w-full max-w-md rounded-2xl border-2 border-fuchsia-400/55 p-6 text-center shadow-2xl space-y-4 select-none"
+          style={{ backgroundColor: 'rgba(24, 15, 30, 0.97)' }}
+        >
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setStep('actions')}
+              className="text-xs text-fuchsia-300 hover:text-white cursor-pointer"
+            >
+              ← Back
+            </button>
+            <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-fuchsia-300">
+              Ceiling Magnet
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-xs text-slate-400 hover:text-white cursor-pointer"
+            >
+              ESC
+            </button>
+          </div>
+
+          <div className="font-display text-2xl font-bold text-white">
+            🧲 Float Lawyer or Witness
+          </div>
+
+          {magnetTargets.length === 0 ? (
+            <p className="text-xs text-fuchsia-100/75 py-3">
+              No Lawyers or Witnesses in court right now (works on Lawyers &amp; Witnesses only).
+            </p>
+          ) : (
+            <div className={`grid gap-3 pt-1 ${magnetTargets.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+              {magnetTargets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    onToggleMagnet(p.id);
+                    onClose();
+                  }}
+                  className={`rounded-xl border-2 text-white font-extrabold text-sm py-3.5 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95 ${
+                    p.magnetSuspended
+                      ? 'bg-[#0e3627] hover:bg-[#154e39] border-emerald-400'
+                      : 'bg-[#351346] hover:bg-[#4c1c63] border-fuchsia-400'
+                  }`}
+                >
+                  <div className="truncate">{p.name}</div>
+                  <div className="text-[10px] font-normal text-white/80 mt-0.5">
+                    {ROLE_LABELS[p.role]} · {p.magnetSuspended ? 'Click to Release!' : 'Zap to Ceiling'}
+                  </div>
+                </button>
+              ))}
+            </div>
           )}
         </div>
       )}

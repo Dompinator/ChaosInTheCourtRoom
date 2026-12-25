@@ -40,6 +40,7 @@ const GRAVITY = -16.5;
 
 interface ConnectedClient {
   id: string;
+  controlledPlayerId: string;
   ws: WebSocket;
   roomCode: string | null;
 }
@@ -221,8 +222,10 @@ export class CourtroomServer {
   }
 
   public handleConnection(ws: WebSocket): void {
+    const id = makeId('p');
     const client: ConnectedClient = {
-      id: makeId('p'),
+      id,
+      controlledPlayerId: id,
       ws,
       roomCode: null,
     };
@@ -319,13 +322,99 @@ export class CourtroomServer {
     if (!client.roomCode) return;
     const room = this.rooms.get(client.roomCode);
     if (!room) return;
-    const player = room.players.get(client.id);
+    const activeId = client.controlledPlayerId || client.id;
+    const player = room.players.get(activeId) ?? room.players.get(client.id);
     if (!player) return;
     room.lastActivityAt = Date.now();
 
     switch (msg.type) {
+      case 'local:add': {
+        const hasRemoteHumans = Array.from(room.players.values()).some(
+          (p) => (p.ownerId ?? p.id) !== client.id
+        );
+        if (hasRemoteHumans) {
+          this.send(client, {
+            type: 'error',
+            message: 'Solo local players can only be added when you are alone in the room.',
+          });
+          return;
+        }
+        if (room.players.size >= 8) {
+          this.send(client, { type: 'error', message: 'Maximum 8 local players in court.' });
+          return;
+        }
+        const owned = Array.from(room.players.values()).filter(
+          (p) => (p.ownerId ?? p.id) === client.id
+        );
+        const primary = room.players.get(client.id) ?? player;
+        const baseName = primary.name.slice(0, 18);
+        const role: CourtRole =
+          !room.lobbyStarted && !room.judgeId ? 'judge' : this.pickNonSpectatorJoinRole(room);
+        const localId = makeId('loc');
+        const placement = resolveRolePlacement(role, localId, room.players.values());
+        const botPlayer: PlayerState = {
+          id: localId,
+          ownerId: client.id,
+          name: `${baseName} (${owned.length + 1})`,
+          role,
+          witnessSide:
+            role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
+          x: placement.x,
+          y: placement.y,
+          z: placement.z,
+          yaw: placement.yaw,
+          vy: 0,
+          isMoving: false,
+          isSprinting: false,
+          seatedSeatId: placement.seatId,
+          heldPropId: null,
+          isRagdoll: false,
+          ragdollUntil: 0,
+          ragdollVx: 0,
+          ragdollVz: 0,
+          eliminatedUntil: 0,
+          mutedByJudge: false,
+          isSpeaking: false,
+          speechLevel: 0,
+          outfitColor: OUTFIT_PALETTE[room.players.size % OUTFIT_PALETTE.length],
+          wins: 0,
+          losses: 0,
+          guiltyCount: 0,
+          lastSpeechText: null,
+          lastSpeechUntil: 0,
+          dynamiteCooldownUntil: 0,
+          canWalk: false,
+          activeEmote: null,
+          emoteUntil: 0,
+          skin: { gender: 'boy', hairColor: 'brown', furry: false },
+          megaphoneActive: false,
+          magnetSuspended: false,
+          joinedAt: Date.now(),
+        };
+        room.players.set(localId, botPlayer);
+        this.broadcast(room, { type: 'player:joined', player: botPlayer });
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: `${botPlayer.name} added (${room.players.size} local players · Solo audio muted).`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'local:switch': {
+        const target = room.players.get(msg.targetId);
+        if (!target || (target.ownerId ?? target.id) !== client.id) return;
+        client.controlledPlayerId = target.id;
+        this.send(client, { type: 'local:switched', playerId: target.id });
+        return;
+      }
+
       case 'lobby:start': {
-        if (player.id !== room.hostId) {
+        if (player.id !== room.hostId && client.id !== room.hostId) {
           this.send(client, { type: 'error', message: 'Only the host can start the court.' });
           return;
         }
@@ -337,36 +426,39 @@ export class CourtroomServer {
           return;
         }
         room.lobbyStarted = true;
-        // Pick a RANDOM player to be the Judge!
+        room.activeLawsuit = null;
+        room.objections = [];
+        room.lieDetector = null;
+        room.lieDetectorPending = null;
+        room.judgeId = null;
+
+        // 1. Choose ONE random player as the Suer FIRST so they can sue anyone except themselves!
         const allPlayers = Array.from(room.players.values());
-        const chosenJudge = allPlayers[Math.floor(Math.random() * allPlayers.length)];
-        if (chosenJudge) {
-          const oldJudge = room.judgeId ? room.players.get(room.judgeId) : null;
-          room.judgeId = chosenJudge.id;
-          if (oldJudge && oldJudge.id !== chosenJudge.id) {
-            const nonJudgeRole: CourtRole = this.pickNonSpectatorJoinRole(room);
-            oldJudge.role = nonJudgeRole;
-            oldJudge.canWalk = false;
-            this.movePlayerToRoleSpot(room, oldJudge, nonJudgeRole);
+        const suer = allPlayers[Math.floor(Math.random() * allPlayers.length)] ?? null;
+        room.suerId = suer ? suer.id : null;
+
+        for (const p of allPlayers) {
+          p.canWalk = false;
+          p.magnetSuspended = false;
+          p.seatedSeatId = null;
+          if (suer && p.id === suer.id) {
+            p.role = 'plaintiff';
+            p.witnessSide = 'plaintiff';
+          } else {
+            p.role = 'witness';
+            p.witnessSide = 'neutral';
           }
-          chosenJudge.role = 'judge';
-          chosenJudge.canWalk = false;
-          this.movePlayerToRoleSpot(room, chosenJudge, 'judge');
         }
-        // Choose random non-judge Suer
-        const suer = this.pickNextSuer(room, undefined, true);
-        if (suer) {
-          room.suerId = suer.id;
-          suer.role = 'plaintiff';
-          suer.canWalk = false;
-          this.movePlayerToRoleSpot(room, suer, 'plaintiff');
+        for (const p of allPlayers) {
+          this.movePlayerToRoleSpot(room, p, p.role);
         }
+
         this.pushFeed(room, {
           id: makeId('msg'),
           senderName: 'Court Clerk',
           senderRole: 'system',
           text: suer
-            ? `Court is in session! Random Judge: ${chosenJudge?.name ?? 'Judge'}. ${suer.name} is the Suer!`
+            ? `Court is in session! ${suer.name} was chosen as the Suer — pick anyone to sue! Judge & court roles will be assigned once the lawsuit is filed.`
             : 'Court is now in session!',
           kind: 'system',
           timestamp: Date.now(),
@@ -437,7 +529,7 @@ export class CourtroomServer {
         if (player.eliminatedUntil > Date.now()) return;
         player.yaw = Number.isFinite(msg.yaw) ? msg.yaw : player.yaw;
 
-        if (player.canWalk && !player.isRagdoll) {
+        if (player.canWalk && !player.isRagdoll && !player.magnetSuspended) {
           player.x = clamp(Number.isFinite(msg.x) ? msg.x : player.x, COURTROOM_BOUNDS.minX + 0.35, COURTROOM_BOUNDS.maxX - 0.35);
           player.z = clamp(Number.isFinite(msg.z) ? msg.z : player.z, COURTROOM_BOUNDS.minZ + 0.35, COURTROOM_BOUNDS.maxZ - 0.35);
           player.y = 0;
@@ -558,10 +650,6 @@ export class CourtroomServer {
           this.send(client, { type: 'error', message: 'You cannot sue yourself.' });
           return;
         }
-        if (defendant.id === room.judgeId) {
-          this.send(client, { type: 'error', message: 'You cannot sue the Judge.' });
-          return;
-        }
         const lawsuit: LawsuitState = {
           id: makeId('case'),
           caseNumber: room.nextCaseNumber++,
@@ -580,12 +668,10 @@ export class CourtroomServer {
         };
         room.activeLawsuit = lawsuit;
         room.suerId = player.id;
-        // Reset any previous free-roam walking when a brand-new lawsuit starts
+        // Reset free-roam walking & magnet suspension when a brand-new lawsuit starts
         for (const p of room.players.values()) {
-          if (p.canWalk) {
-            p.canWalk = false;
-            this.movePlayerToRoleSpot(room, p, p.role);
-          }
+          p.canWalk = false;
+          p.magnetSuspended = false;
         }
         this.assignLawsuitRoles(room, lawsuit);
         this.pushFeed(room, {
@@ -601,7 +687,7 @@ export class CourtroomServer {
       }
 
       case 'lawsuit:activateNext': {
-        if (player.id !== room.judgeId && player.id !== room.hostId) return;
+        if (player.id !== room.judgeId && player.id !== room.hostId && client.id !== room.hostId) return;
         if (room.lawsuitQueue.length === 0) return;
         const next = room.lawsuitQueue.shift()!;
         next.status = 'active';
@@ -621,7 +707,7 @@ export class CourtroomServer {
       }
 
       case 'lawsuit:close': {
-        if (player.id !== room.judgeId && player.id !== room.hostId) return;
+        if (player.id !== room.judgeId && player.id !== room.hostId && client.id !== room.hostId) return;
         if (!room.activeLawsuit) return;
         this.pushFeed(room, {
           id: makeId('msg'),
@@ -1079,53 +1165,69 @@ export class CourtroomServer {
           timestamp: Date.now(),
         });
 
-        // Continuous gameplay — zero rounds! Rotate to the next Suer so everyone gets a turn.
+        // Continuous gameplay — release Judge & reset roles so the next Suer can sue anyone!
         const prevPlaintiffId = lawsuit.plaintiffId;
         room.activeLawsuit = null;
         room.objections = [];
-        if (verdict === 'guilty' && defendant && defendant.id !== room.judgeId && defendant.eliminatedUntil <= Date.now()) {
+        room.lieDetector = null;
+        room.lieDetectorPending = null;
+        room.judgeId = null;
+
+        for (const p of room.players.values()) {
+          if (p.magnetSuspended) {
+            p.magnetSuspended = false;
+            if (!(verdict === 'not_guilty' && p.id === defendant?.id)) {
+              this.movePlayerToRoleSpot(room, p, p.role);
+            }
+          }
+        }
+
+        // Former Judge steps down into the gallery so they can be sued or picked as next Suer
+        player.role = 'witness';
+        player.witnessSide = 'neutral';
+        player.canWalk = false;
+        player.magnetSuspended = false;
+        this.movePlayerToRoleSpot(room, player, 'witness');
+
+        if (verdict === 'guilty' && defendant && defendant.eliminatedUntil <= Date.now()) {
           defendant.role = 'witness';
+          defendant.witnessSide = 'neutral';
           defendant.canWalk = false;
           this.movePlayerToRoleSpot(room, defendant, 'witness');
         }
-        if (plaintiff && plaintiff.id !== room.judgeId) {
+        if (plaintiff) {
           plaintiff.role = 'witness';
+          plaintiff.witnessSide = 'neutral';
           plaintiff.canWalk = false;
           this.movePlayerToRoleSpot(room, plaintiff, 'witness');
         }
-        const nextSuer = this.pickNextSuer(room, prevPlaintiffId);
-        if (nextSuer && nextSuer.id !== (verdict === 'not_guilty' ? defendant?.id : '')) {
+
+        const avoidIds = new Set<string>([prevPlaintiffId]);
+        if (verdict === 'not_guilty' && defendant) {
+          avoidIds.add(defendant.id);
+        }
+        const allCandidates = Array.from(room.players.values());
+        const preferred = allCandidates.filter((p) => !avoidIds.has(p.id));
+        const fallback = allCandidates.filter(
+          (p) => !(verdict === 'not_guilty' && defendant && p.id === defendant.id)
+        );
+        const suerPool = preferred.length > 0 ? preferred : fallback.length > 0 ? fallback : allCandidates;
+        const nextSuer = suerPool[Math.floor(Math.random() * suerPool.length)] ?? null;
+        if (nextSuer) {
           room.suerId = nextSuer.id;
           nextSuer.role = 'plaintiff';
+          nextSuer.witnessSide = 'plaintiff';
           nextSuer.canWalk = false;
+          nextSuer.magnetSuspended = false;
           this.movePlayerToRoleSpot(room, nextSuer, 'plaintiff');
           this.pushFeed(room, {
             id: makeId('msg'),
             senderName: 'Court Clerk',
             senderRole: 'system',
-            text: `Next up: ${nextSuer.name} is now the Suer — choose the next lawsuit.`,
+            text: `Next up: ${nextSuer.name} is the Suer — pick anyone to sue!`,
             kind: 'system',
             timestamp: Date.now(),
           });
-        } else {
-          // Avoid immediately re-seating an acquitted walking defendant if possible
-          const altSuer = Array.from(room.players.values()).find(
-            (p) => p.id !== room.judgeId && p.id !== defendant?.id
-          );
-          if (altSuer) {
-            room.suerId = altSuer.id;
-            altSuer.role = 'plaintiff';
-            altSuer.canWalk = false;
-            this.movePlayerToRoleSpot(room, altSuer, 'plaintiff');
-            this.pushFeed(room, {
-              id: makeId('msg'),
-              senderName: 'Court Clerk',
-              senderRole: 'system',
-              text: `Next up: ${altSuer.name} is now the Suer — choose the next lawsuit.`,
-              kind: 'system',
-              timestamp: Date.now(),
-            });
-          }
         }
         this.broadcastSnapshot(room);
         return;
@@ -1133,6 +1235,7 @@ export class CourtroomServer {
 
       case 'player:reenter': {
         player.eliminatedUntil = 0;
+        player.magnetSuspended = false;
         this.movePlayerToRoleSpot(room, player, player.role);
         this.pushFeed(room, {
           id: makeId('msg'),
@@ -1431,6 +1534,72 @@ export class CourtroomServer {
         return;
       }
 
+      case 'judge:toggleMagnet': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can use the Ceiling Magnet!' });
+          return;
+        }
+        const target = room.players.get(msg.targetId);
+        if (!target || target.id === room.judgeId) return;
+        if (
+          target.role !== 'witness' &&
+          target.role !== 'lawyer_plaintiff' &&
+          target.role !== 'lawyer_defendant'
+        ) {
+          this.send(client, {
+            type: 'error',
+            message: 'Ceiling Magnet only works on Lawyers and Witnesses!',
+          });
+          return;
+        }
+        target.magnetSuspended = !target.magnetSuspended;
+        if (target.magnetSuspended) {
+          target.seatedSeatId = null;
+          target.canWalk = false;
+          target.y = 4.55;
+          target.vy = 0;
+          target.isMoving = false;
+          target.isSprinting = false;
+          this.broadcast(room, { type: 'player:updated', player: target });
+          this.broadcast(room, {
+            type: 'effect:magnet',
+            targetId: target.id,
+            active: true,
+            x: target.x,
+            y: target.y,
+            z: target.z,
+          });
+          this.pushFeed(room, {
+            id: makeId('msg'),
+            senderName: `Judge ${player.name}`,
+            senderRole: 'judge',
+            text: `🧲 Zapped ${target.name} onto the Ceiling Magnet!`,
+            kind: 'system',
+            timestamp: Date.now(),
+          });
+        } else {
+          this.movePlayerToRoleSpot(room, target, target.role);
+          this.broadcast(room, {
+            type: 'effect:magnet',
+            targetId: target.id,
+            active: false,
+            x: target.x,
+            y: target.y,
+            z: target.z,
+          });
+          this.pushFeed(room, {
+            id: makeId('msg'),
+            senderName: `Judge ${player.name}`,
+            senderRole: 'judge',
+            text: `🧲 Released ${target.name} from the Ceiling Magnet.`,
+            kind: 'system',
+            timestamp: Date.now(),
+          });
+        }
+        this.broadcastSnapshot(room);
+        return;
+      }
+
       case 'player:emote': {
         if (player.eliminatedUntil > Date.now()) return;
         const valid = msg.emote === 'cry' || msg.emote === 'laugh' || msg.emote === 'uwu' ? msg.emote : 'laugh';
@@ -1535,6 +1704,21 @@ export class CourtroomServer {
   }
 
   private joinRoom(client: ConnectedClient, room: RoomState, rawName: string): void {
+    client.controlledPlayerId = client.id;
+    // If a real remote player joins before court starts, clear any solo local puppets
+    if (!room.lobbyStarted && room.players.size > 0) {
+      let clearedAny = false;
+      for (const [pid, p] of room.players.entries()) {
+        if (p.ownerId && p.ownerId !== p.id) {
+          room.players.delete(pid);
+          clearedAny = true;
+        }
+      }
+      if (clearedAny) {
+        this.broadcastSnapshot(room);
+      }
+    }
+
     const cleanName = sanitizeText(rawName, 24) || `Citizen ${Math.floor(Math.random() * 900 + 100)}`;
     const isFirst = room.players.size === 0;
     // Nobody ever spectates — joiners jump straight in as a Witness or Lawyer!
@@ -1544,6 +1728,7 @@ export class CourtroomServer {
 
     const player: PlayerState = {
       id: client.id,
+      ownerId: client.id,
       name: cleanName,
       role,
       witnessSide: role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
@@ -1576,6 +1761,7 @@ export class CourtroomServer {
       emoteUntil: 0,
       skin: { gender: 'boy', hairColor: 'brown', furry: false },
       megaphoneActive: false,
+      magnetSuspended: false,
       joinedAt: Date.now(),
     };
 
@@ -1583,7 +1769,7 @@ export class CourtroomServer {
     room.clients.set(client.id, client);
     room.players.set(client.id, player);
     if (!room.hostId) room.hostId = client.id;
-    if (!room.judgeId) room.judgeId = client.id;
+    if (!room.judgeId && !room.lobbyStarted) room.judgeId = client.id;
     room.lastActivityAt = Date.now();
 
     this.send(client, {
@@ -1607,18 +1793,27 @@ export class CourtroomServer {
     const code = client.roomCode;
     if (!code) return;
     client.roomCode = null;
+    client.controlledPlayerId = client.id;
     const room = this.rooms.get(code);
     if (!room) return;
 
     const player = room.players.get(client.id);
-    if (player?.heldPropId) {
-      const prop = room.props.get(player.heldPropId);
-      if (prop) prop.heldById = null;
+    const ownedIds = new Set<string>([client.id]);
+    for (const [pid, p] of room.players.entries()) {
+      if (p.ownerId === client.id) ownedIds.add(pid);
+    }
+
+    for (const pid of ownedIds) {
+      const ownedPlayer = room.players.get(pid);
+      if (ownedPlayer?.heldPropId) {
+        const prop = room.props.get(ownedPlayer.heldPropId);
+        if (prop) prop.heldById = null;
+      }
+      room.players.delete(pid);
     }
 
     room.clients.delete(client.id);
-    room.players.delete(client.id);
-    if (room.lieDetector?.targetId === client.id) {
+    if (room.lieDetector && ownedIds.has(room.lieDetector.targetId)) {
       room.lieDetector = null;
       room.lieDetectorPending = null;
     }
@@ -1628,27 +1823,49 @@ export class CourtroomServer {
       return;
     }
 
-    if (room.hostId === client.id) {
+    if (room.hostId && ownedIds.has(room.hostId)) {
       room.hostId = room.players.keys().next().value ?? null;
     }
-    if (room.judgeId === client.id) {
-      const remaining = Array.from(room.players.values());
-      const nextJudge = remaining[Math.floor(Math.random() * remaining.length)] ?? null;
-      room.judgeId = nextJudge ? nextJudge.id : null;
-      if (nextJudge) {
-        nextJudge.role = 'judge';
-        nextJudge.canWalk = false;
-        this.movePlayerToRoleSpot(room, nextJudge, 'judge');
+    if (room.judgeId && ownedIds.has(room.judgeId)) {
+      if (!room.lobbyStarted || room.activeLawsuit) {
+        const remaining = Array.from(room.players.values());
+        const preferred = room.activeLawsuit
+          ? remaining.filter(
+              (p) => p.id !== room.activeLawsuit!.plaintiffId && p.id !== room.activeLawsuit!.defendantId
+            )
+          : remaining;
+        const pool = preferred.length > 0 ? preferred : remaining;
+        const nextJudge = pool[Math.floor(Math.random() * pool.length)] ?? null;
+        room.judgeId = nextJudge ? nextJudge.id : null;
+        if (nextJudge) {
+          nextJudge.role = 'judge';
+          nextJudge.canWalk = false;
+          nextJudge.magnetSuspended = false;
+          this.movePlayerToRoleSpot(room, nextJudge, 'judge');
+        }
+      } else {
+        room.judgeId = null;
       }
     }
     if (room.players.size < 3 && !room.activeLawsuit) {
       room.lobbyStarted = false;
       room.suerId = null;
-    } else if (room.suerId === client.id) {
+      if (!room.judgeId) {
+        const first = room.players.values().next().value as PlayerState | undefined;
+        if (first) {
+          room.judgeId = first.id;
+          first.role = 'judge';
+          first.canWalk = false;
+          first.magnetSuspended = false;
+          this.movePlayerToRoleSpot(room, first, 'judge');
+        }
+      }
+    } else if (room.suerId && ownedIds.has(room.suerId)) {
       const nextSuer = this.pickNextSuer(room);
       room.suerId = nextSuer?.id ?? null;
       if (nextSuer) {
         nextSuer.role = 'plaintiff';
+        nextSuer.magnetSuspended = false;
         this.movePlayerToRoleSpot(room, nextSuer, 'plaintiff');
       }
     }
@@ -1712,6 +1929,7 @@ export class CourtroomServer {
     }
 
     player.role = newRole;
+    player.magnetSuspended = false;
     if (witnessSide) player.witnessSide = witnessSide;
     this.movePlayerToRoleSpot(room, player, newRole);
     this.pushFeed(room, {
@@ -1752,23 +1970,47 @@ export class CourtroomServer {
   }
 
   private assignLawsuitRoles(room: RoomState, lawsuit: LawsuitState): void {
+    room.judgeId = null;
+    const allPlayers = Array.from(room.players.values());
+    for (const p of allPlayers) {
+      p.seatedSeatId = null;
+      p.canWalk = false;
+      p.magnetSuspended = false;
+      p.eliminatedUntil = 0;
+      p.witnessSide = 'neutral';
+    }
+
     const plaintiff = room.players.get(lawsuit.plaintiffId);
     const defendant = room.players.get(lawsuit.defendantId);
-    if (plaintiff && plaintiff.id !== room.judgeId) {
+    if (plaintiff) {
       plaintiff.role = 'plaintiff';
+      plaintiff.witnessSide = 'plaintiff';
       this.movePlayerToRoleSpot(room, plaintiff, 'plaintiff');
     }
-    if (defendant && defendant.id !== room.judgeId) {
-      // Free defendant seat if another player happened to be sitting there
-      for (const other of room.players.values()) {
-        if (other.id !== defendant.id && other.seatedSeatId === 'defendant_seat_0') {
-          other.seatedSeatId = null;
-          this.movePlayerToRoleSpot(room, other, other.role);
-        }
-      }
+    if (defendant) {
       defendant.role = 'defendant';
+      defendant.witnessSide = 'defendant';
       this.movePlayerToRoleSpot(room, defendant, 'defendant');
     }
+
+    // Assign Judge & remaining court roles AFTER the Suer picked the target!
+    const others = allPlayers.filter((p) => p.id !== plaintiff?.id && p.id !== defendant?.id);
+    if (others.length > 0) {
+      const jIdx = Math.floor(Math.random() * others.length);
+      const chosenJudge = others.splice(jIdx, 1)[0];
+      room.judgeId = chosenJudge.id;
+      chosenJudge.role = 'judge';
+      this.movePlayerToRoleSpot(room, chosenJudge, 'judge');
+    }
+
+    const extraRoles: CourtRole[] = ['lawyer_plaintiff', 'lawyer_defendant', 'witness'];
+    others.forEach((extra, idx) => {
+      const role = extraRoles[idx % extraRoles.length];
+      extra.role = role;
+      extra.witnessSide =
+        role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral';
+      this.movePlayerToRoleSpot(room, extra, role);
+    });
   }
 
   private promoteNextLawsuit(room: RoomState): void {

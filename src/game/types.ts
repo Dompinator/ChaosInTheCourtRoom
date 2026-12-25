@@ -81,6 +81,7 @@ export interface SeatDef {
 
 export interface PlayerState {
   id: string;
+  ownerId?: string;
   name: string;
   role: CourtRole;
   witnessSide: WitnessSide;
@@ -113,6 +114,7 @@ export interface PlayerState {
   emoteUntil: number;
   skin: PlayerSkin;
   megaphoneActive: boolean;
+  magnetSuspended: boolean;
   joinedAt: number;
 }
 
@@ -468,9 +470,12 @@ export type ClientMessage =
   | { type: 'lieDetector:trigger' }
   | { type: 'lieDetector:dismiss' }
   | { type: 'judge:returnBench' }
+  | { type: 'judge:toggleMagnet'; targetId: string }
   | { type: 'player:emote'; emote: EmoteKind }
   | { type: 'player:skin'; skin: PlayerSkin }
   | { type: 'player:reenter' }
+  | { type: 'local:add' }
+  | { type: 'local:switch'; targetId: string }
   | { type: 'rtc:offer'; targetId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:answer'; targetId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:ice'; targetId: string; candidate: RTCIceCandidateInit };
@@ -495,11 +500,13 @@ export type ServerMessage =
   | { type: 'effect:dynamiteExplosion'; x: number; y: number; z: number }
   | { type: 'effect:confettiBlast'; x: number; y: number; z: number; dirX: number; dirY: number; dirZ: number }
   | { type: 'effect:lieDetector'; phase: 'scan' | 'truth' | 'lie'; x: number; y: number; z: number; targetName: string; rollId: number }
+  | { type: 'effect:magnet'; targetId: string; active: boolean; x: number; y: number; z: number }
   | { type: 'effect:clearBlood' }
   | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number }
   | { type: 'effect:witnessCalled'; witnessId: string; witnessName: string; x: number; y: number; z: number }
   | { type: 'effect:emote'; playerId: string; emote: EmoteKind; until: number }
   | { type: 'feed:item'; item: ChatFeedItem }
+  | { type: 'local:switched'; playerId: string }
   | { type: 'rtc:offer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:answer'; fromId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'rtc:ice'; fromId: string; candidate: RTCIceCandidateInit };

@@ -93,9 +93,7 @@ export const CourtDrawer: React.FC<CourtDrawerProps> = ({
   const isHost = local?.id === snapshot.hostId;
   const isSuer = local?.id === snapshot.suerId;
   const suerName = snapshot.players.find((p) => p.id === snapshot.suerId)?.name ?? 'the Suer';
-  const potentialDefendants = snapshot.players.filter(
-    (p) => p.id !== localPlayerId && p.id !== snapshot.judgeId
-  );
+  const potentialDefendants = snapshot.players.filter((p) => p.id !== localPlayerId);
   const selectedDef =
     defendantId && potentialDefendants.some((p) => p.id === defendantId)
       ? defendantId
