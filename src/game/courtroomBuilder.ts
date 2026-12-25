@@ -7,10 +7,12 @@ export interface CourtroomBuildResult {
   gavelPivot: THREE.Group;
   gavelInteractMeshes: THREE.Object3D[];
   redButtonCap: THREE.Mesh;
-  redButtonMat: THREE.MeshStandardMaterial;
+  redButtonMat: THREE.MeshPhysicalMaterial;
   redButtonInteractMeshes: THREE.Object3D[];
   witnessHighlight: THREE.Mesh;
   chandelierLights: THREE.PointLight[];
+  dustMotes: THREE.Points;
+  dustBasePositions: Float32Array;
   disposables: Array<{ dispose: () => void }>;
 }
 
@@ -27,70 +29,98 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     return obj;
   };
 
-  // Materials palette with strong roughness/metalness contrast
+  // Materials palette with rich PBR contrast, clearcoat lacquers, bump maps & brushed metals
   const floorMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.floorColor,
       roughnessMap: textures.floorRoughness,
-      roughness: 0.72,
+      bumpMap: textures.floorBump,
+      bumpScale: 0.024,
+      roughness: 0.62,
       metalness: 0.04,
+      clearcoat: 0.3,
+      clearcoatRoughness: 0.38,
+      envMapIntensity: 0.9,
     })
   );
   const walnutMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.walnutColor,
-      roughness: 0.56,
+      bumpMap: textures.walnutBump,
+      bumpScale: 0.014,
+      roughness: 0.48,
       metalness: 0.05,
+      clearcoat: 0.28,
+      clearcoatRoughness: 0.36,
     })
   );
   const walnutDarkMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.walnutColor,
-      color: 0x80604a,
-      roughness: 0.44,
+      bumpMap: textures.walnutBump,
+      bumpScale: 0.016,
+      color: 0x7d5d46,
+      roughness: 0.36,
       metalness: 0.08,
+      clearcoat: 0.42,
+      clearcoatRoughness: 0.28,
     })
   );
   const panelMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.walnutPanel,
-      roughness: 0.62,
+      bumpMap: textures.walnutBump,
+      bumpScale: 0.015,
+      roughness: 0.52,
       metalness: 0.04,
+      clearcoat: 0.2,
+      clearcoatRoughness: 0.45,
     })
   );
   const plasterMat = track(
     new THREE.MeshStandardMaterial({
       map: textures.plasterColor,
+      bumpMap: textures.plasterBump,
+      bumpScale: 0.018,
       roughness: 0.92,
       metalness: 0.0,
     })
   );
   const carpetMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.carpetColor,
       roughness: 0.96,
       metalness: 0.0,
+      sheen: 0.35,
+      sheenRoughness: 0.85,
+      sheenColor: new THREE.Color(0x8e3336),
     })
   );
   const brassMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xd2a44e,
-      roughness: 0.24,
-      metalness: 0.92,
+    new THREE.MeshPhysicalMaterial({
+      color: 0xd9ac56,
+      roughness: 0.2,
+      metalness: 0.94,
+      anisotropy: 0.65,
+      envMapIntensity: 1.25,
     })
   );
   const darkMetalMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0x2b2826,
-      roughness: 0.36,
-      metalness: 0.85,
+      color: 0x262321,
+      roughness: 0.32,
+      metalness: 0.88,
+      envMapIntensity: 1.1,
     })
   );
   const leatherMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x451a17,
-      roughness: 0.58,
-      metalness: 0.06,
+    new THREE.MeshPhysicalMaterial({
+      color: 0x4b1c18,
+      roughness: 0.52,
+      metalness: 0.05,
+      sheen: 0.42,
+      sheenRoughness: 0.62,
+      sheenColor: new THREE.Color(0x803730),
     })
   );
   const greenFeltMat = track(
@@ -230,6 +260,28 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     addBox(0.16, 3.6, 0.18, 0.05, 0.1, -1.32, walnutDarkMat, false, true, winFrame);
     addBox(0.16, 3.6, 0.18, 0.05, 0.1, 1.32, walnutDarkMat, false, true, winFrame);
     addBox(0.32, 0.18, 3.0, 0.1, -1.78, 0, marbleTrimMat, false, true, winFrame);
+
+    // Soft volumetric diagonal golden sunbeam streaming into the courtroom
+    const beamMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xffe0a3,
+        transparent: true,
+        opacity: 0.055,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      })
+    );
+    const beam = new THREE.Mesh(track(new THREE.PlaneGeometry(2.35, 9.2)), beamMat);
+    beam.position.set(3.8, -1.25, 0);
+    beam.rotation.z = 0.86;
+    winFrame.add(beam);
+
+    const beamCross = new THREE.Mesh(track(new THREE.PlaneGeometry(2.1, 8.8)), beamMat);
+    beamCross.position.set(3.8, -1.25, 0);
+    beamCross.rotation.z = 0.86;
+    beamCross.rotation.x = 0.52;
+    winFrame.add(beamCross);
   }
 
   // Brass wall sconces on RIGHT wall
@@ -253,16 +305,23 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     sconce.add(bulb);
   }
 
-  // Grand framed courtroom brass seal above the Judge's bench
+  // Grand framed courtroom brass seal above the Judge's bench with carved walnut backing
+  const sealBacking = new THREE.Mesh(track(new THREE.TorusGeometry(1.44, 0.11, 14, 48)), walnutDarkMat);
+  sealBacking.position.set(0, 4.85, -10.22);
+  group.add(sealBacking);
+
   const sealMesh = new THREE.Mesh(
     track(new THREE.CylinderGeometry(1.38, 1.38, 0.1, 48)),
     [
       brassMat,
       track(
-        new THREE.MeshStandardMaterial({
+        new THREE.MeshPhysicalMaterial({
           map: textures.sealTexture,
-          roughness: 0.28,
-          metalness: 0.65,
+          roughness: 0.24,
+          metalness: 0.72,
+          clearcoat: 0.35,
+          clearcoatRoughness: 0.25,
+          envMapIntensity: 1.2,
         })
       ),
       brassMat,
@@ -271,6 +330,40 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
   sealMesh.rotation.x = Math.PI / 2;
   sealMesh.position.set(0, 4.85, -10.16);
   group.add(sealMesh);
+
+  // Twin classic legal bookshelves flanking the front wall behind the Judge
+  const bookPalette = [0x5d1d22, 0x1d344f, 0x264833, 0x6b4b24, 0x3f2447, 0x4b2a1a];
+  for (const bx of [-5.8, 5.8]) {
+    const shelf = new THREE.Group();
+    shelf.position.set(bx, 0, -9.96);
+    group.add(shelf);
+    addBox(2.25, 3.1, 0.42, 0, 1.55, 0, walnutDarkMat, true, true, shelf);
+    for (let row = 0; row < 4; row++) {
+      const sy = 0.52 + row * 0.68;
+      addBox(2.06, 0.06, 0.36, 0, sy, 0.06, walnutMat, false, true, shelf);
+      let cursorX = -0.94;
+      let idx = row * 7 + (bx < 0 ? 0 : 13);
+      while (cursorX < 0.86) {
+        const bw = 0.09 + ((idx * 17) % 5) * 0.015;
+        const bh = 0.38 + ((idx * 23) % 4) * 0.04;
+        const bMat = track(
+          new THREE.MeshStandardMaterial({
+            color: bookPalette[idx % bookPalette.length],
+            roughness: 0.82,
+            metalness: 0.04,
+          })
+        );
+        addBox(bw, bh, 0.24, cursorX + bw / 2, sy + 0.03 + bh / 2, 0.08, bMat, false, true, shelf);
+        // Subtle gold spine band on alternating legal volumes
+        if (idx % 2 === 0) {
+          addBox(bw * 0.92, 0.025, 0.012, cursorX + bw / 2, sy + 0.03 + bh * 0.72, 0.205, brassMat, false, false, shelf);
+        }
+        cursorX += bw + 0.016 + (idx % 5 === 0 ? 0.06 : 0);
+        idx++;
+      }
+    }
+    addBox(2.38, 0.14, 0.5, 0, 3.14, 0.04, walnutDarkMat, true, true, shelf);
+  }
 
   // Subtle decorative brass banner trim around the seal
   const flagPoles = [-3.9, 3.9];
@@ -419,12 +512,14 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
   btnBezel.userData.interactable = 'red_button';
   redButtonGroup.add(btnBezel);
   const redButtonMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xcc1818,
-      emissive: 0x7a0808,
-      emissiveIntensity: 0.42,
-      roughness: 0.16,
-      metalness: 0.08,
+    new THREE.MeshPhysicalMaterial({
+      color: 0xd41919,
+      emissive: 0x8a0909,
+      emissiveIntensity: 0.48,
+      roughness: 0.12,
+      metalness: 0.06,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
     })
   );
   const redButtonCap = new THREE.Mesh(track(new THREE.CylinderGeometry(0.21, 0.22, 0.15, 28)), redButtonMat);
@@ -434,7 +529,7 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
   redButtonGroup.add(redButtonCap);
   const redButtonInteractMeshes: THREE.Object3D[] = [btnBase, btnBezel, redButtonCap];
 
-  // Banker's lamp on Judge's bench
+  // Banker's lamp on Judge's bench with warm local desk glow
   const lampGroup = new THREE.Group();
   lampGroup.position.set(-1.52, 1.09, 0.05);
   benchGroup.add(lampGroup);
@@ -450,6 +545,35 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
   lampShade.rotation.z = Math.PI / 2;
   lampShade.position.set(0, 0.35, 0.04);
   lampGroup.add(lampShade);
+  const deskLight = new THREE.PointLight(0xffd28e, 4.2, 5.2, 1.9);
+  deskLight.position.set(0.05, 0.28, 0.18);
+  lampGroup.add(deskLight);
+
+  // Brass Scales of Justice sculpture on the Judge's bench corner
+  const scalesGroup = new THREE.Group();
+  scalesGroup.position.set(1.76, 1.09, 0.02);
+  scalesGroup.rotation.y = -0.35;
+  benchGroup.add(scalesGroup);
+  const sBase = new THREE.Mesh(track(new THREE.CylinderGeometry(0.11, 0.135, 0.04, 20)), brassMat);
+  sBase.position.y = 0.02;
+  sBase.castShadow = true;
+  scalesGroup.add(sBase);
+  const sStem = new THREE.Mesh(track(new THREE.CylinderGeometry(0.016, 0.022, 0.48, 12)), brassMat);
+  sStem.position.y = 0.26;
+  scalesGroup.add(sStem);
+  const sArm = new THREE.Mesh(track(new THREE.CylinderGeometry(0.012, 0.012, 0.38, 10)), brassMat);
+  sArm.rotation.z = Math.PI / 2 + 0.09; // slightly tilted for comedic flair
+  sArm.position.y = 0.46;
+  scalesGroup.add(sArm);
+  for (const side of [-1, 1]) {
+    const panY = side < 0 ? 0.24 : 0.28;
+    const chain = new THREE.Mesh(track(new THREE.CylinderGeometry(0.004, 0.004, 0.2, 6)), brassMat);
+    chain.position.set(side * 0.18, panY + 0.1, 0);
+    scalesGroup.add(chain);
+    const pan = new THREE.Mesh(track(new THREE.CylinderGeometry(0.075, 0.055, 0.025, 16)), brassMat);
+    pan.position.set(side * 0.18, panY, 0);
+    scalesGroup.add(pan);
+  }
 
   // Elevated Judge Throne riser platform so the Judge towers over the bench with a clear full-room view
   addBox(1.55, 0.43, 1.45, 0, 0.665, -7.7, walnutDarkMat, true, true);
@@ -558,6 +682,40 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     }
   }
 
+  // === FLOATING GOLDEN SUNLIT DUST MOTES ===
+  const dustCount = 130;
+  const dustBasePositions = new Float32Array(dustCount * 3);
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount; i++) {
+    // Biased gently toward the left sunlit half of the courtroom
+    const px = -7.6 + Math.random() * 14.0;
+    const py = 0.8 + Math.random() * 5.6;
+    const pz = -8.6 + Math.random() * 17.0;
+    dustBasePositions[i * 3] = px;
+    dustBasePositions[i * 3 + 1] = py;
+    dustBasePositions[i * 3 + 2] = pz;
+    dustPositions[i * 3] = px;
+    dustPositions[i * 3 + 1] = py;
+    dustPositions[i * 3 + 2] = pz;
+  }
+  const dustGeo = track(new THREE.BufferGeometry());
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  const dustMat = track(
+    new THREE.PointsMaterial({
+      map: textures.dustMoteTexture,
+      color: 0xffdf9e,
+      size: 0.14,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: true,
+    })
+  );
+  const dustMotes = new THREE.Points(dustGeo, dustMat);
+  dustMotes.frustumCulled = false;
+  group.add(dustMotes);
+
   return {
     group,
     gavelPivot,
@@ -567,6 +725,8 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     redButtonInteractMeshes,
     witnessHighlight,
     chandelierLights,
+    dustMotes,
+    dustBasePositions,
     disposables,
   };
 }

@@ -121,7 +121,7 @@ export class CourtroomEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.18;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -132,8 +132,8 @@ export class CourtroomEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x211914);
-    this.scene.fog = new THREE.FogExp2(0x241a13, 0.021);
+    this.scene.background = new THREE.Color(0x211710);
+    this.scene.fog = new THREE.FogExp2(0x211710, 0.017);
 
     this.camera = new THREE.PerspectiveCamera(50, w / h, 0.08, 80);
     this.camera.position.set(2.4, 2.55, 1.8);
@@ -144,26 +144,27 @@ export class CourtroomEngine {
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // Warm sunlit key light streaming through left arched windows + cool Hemisphere fill
-    const hemi = new THREE.HemisphereLight(0xdbe4f0, 0x4b3320, 0.85);
+    // Warm golden-hour key light streaming through left arched windows + cool Hemisphere fill
+    const hemi = new THREE.HemisphereLight(0xe6edf7, 0x573822, 0.88);
     this.scene.add(hemi);
 
-    const sunKey = new THREE.DirectionalLight(0xffe1b0, 2.15);
-    sunKey.position.set(-10, 8.5, 2.5);
+    const sunKey = new THREE.DirectionalLight(0xffdfb0, 2.38);
+    sunKey.position.set(-10.5, 8.2, 2.2);
     sunKey.castShadow = !this.isSoftwareGl;
     sunKey.shadow.mapSize.set(2048, 2048);
+    sunKey.shadow.radius = 2.8;
     sunKey.shadow.camera.near = 1;
     sunKey.shadow.camera.far = 32;
     sunKey.shadow.camera.left = -12;
     sunKey.shadow.camera.right = 12;
     sunKey.shadow.camera.top = 12;
     sunKey.shadow.camera.bottom = -12;
-    sunKey.shadow.bias = -0.0005;
-    sunKey.shadow.normalBias = 0.02;
+    sunKey.shadow.bias = -0.0004;
+    sunKey.shadow.normalBias = 0.018;
     this.scene.add(sunKey);
 
-    const rimFill = new THREE.DirectionalLight(0x9cb9d6, 0.52);
-    rimFill.position.set(8, 5, -7);
+    const rimFill = new THREE.DirectionalLight(0x90aed8, 0.62);
+    rimFill.position.set(8.5, 5.2, -7);
     this.scene.add(rimFill);
 
     this.textures = createCourtroomTextures(this.renderer.capabilities.getMaxAnisotropy());
@@ -967,6 +968,27 @@ export class CourtroomEngine {
     const wMat = this.courtroom.witnessHighlight.material as THREE.MeshBasicMaterial;
     const targetOpacity = this.activeCalledWitnessId ? 0.52 + Math.sin(this.elapsed * 4) * 0.18 : 0;
     wMat.opacity = THREE.MathUtils.damp(wMat.opacity, targetOpacity, 6, dt);
+
+    // Subtle warm chandelier shimmer
+    for (let i = 0; i < this.courtroom.chandelierLights.length; i++) {
+      const light = this.courtroom.chandelierLights[i];
+      light.intensity =
+        16.2 +
+        Math.sin(this.elapsed * 2.1 + i * 1.9) * 0.45 +
+        Math.sin(this.elapsed * 5.3 + i * 0.7) * 0.22;
+    }
+
+    // Gentle sunlit golden dust mote drift (zero allocations)
+    const dustPosAttr = this.courtroom.dustMotes.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const base = this.courtroom.dustBasePositions;
+    const arr = dustPosAttr.array as Float32Array;
+    for (let i = 0; i < base.length; i += 3) {
+      const phase = i * 0.13;
+      arr[i] = base[i] + Math.sin(this.elapsed * 0.28 + phase) * 0.26;
+      arr[i + 1] = base[i + 1] + Math.sin(this.elapsed * 0.19 + phase * 1.4) * 0.18;
+      arr[i + 2] = base[i + 2] + Math.cos(this.elapsed * 0.22 + phase * 0.9) * 0.22;
+    }
+    dustPosAttr.needsUpdate = true;
 
     // Update all character rigs & remote voice positions
     for (const [id, player] of this.players.entries()) {
