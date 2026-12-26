@@ -2,6 +2,14 @@ import * as THREE from 'three';
 import type { CourtroomTextureSet } from './proceduralTextures';
 import { COURTROOM_SEATS } from './types';
 
+export interface WallPictureSlot {
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  aspect: number;
+  currentUrl: string | null;
+  activeTexture: THREE.Texture | null;
+}
+
 export interface CourtroomBuildResult {
   group: THREE.Group;
   gavelPivot: THREE.Group;
@@ -13,6 +21,7 @@ export interface CourtroomBuildResult {
   chandelierLights: THREE.PointLight[];
   dustMotes: THREE.Points;
   dustBasePositions: Float32Array;
+  wallPictureSlots: WallPictureSlot[];
   disposables: Array<{ dispose: () => void }>;
 }
 
@@ -284,25 +293,109 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     winFrame.add(beamCross);
   }
 
-  // Brass wall sconces on RIGHT wall
-  for (const sz of [-5.2, 0.2, 5.6]) {
+  // === 3 FRAMED PICTURES ON THE JUDGE'S LEFT WALL (+X wall, facing inward -X) ===
+  // Judge sits at (0, 0.88, -7.75) facing +Z, so +X is directly to the Judge's left!
+  const wallPictureSlots: WallPictureSlot[] = [];
+  const pictureZPositions = [-3.2, 0.0, 3.2];
+  const picOuterW = 2.42;
+  const picOuterH = 1.84;
+  const picInnerW = 2.12;
+  const picInnerH = 1.56;
+  const picCenterY = 3.92;
+
+  for (const pz of pictureZPositions) {
+    const frameGroup = new THREE.Group();
+    frameGroup.position.set(8.56, picCenterY, pz);
+    // Rotate so local +Z points along -X (inward toward the courtroom & Judge)
+    frameGroup.rotation.y = -Math.PI / 2;
+    group.add(frameGroup);
+
+    // Backing board
+    addBox(picOuterW, picOuterH, 0.06, 0, 0, 0, walnutDarkMat, false, true, frameGroup);
+
+    // Molded walnut outer frame rails
+    const borderThick = 0.12;
+    addBox(picOuterW, borderThick, 0.1, 0, picOuterH / 2 - borderThick / 2, 0.03, walnutDarkMat, false, true, frameGroup);
+    addBox(picOuterW, borderThick, 0.1, 0, -picOuterH / 2 + borderThick / 2, 0.03, walnutDarkMat, false, true, frameGroup);
+    addBox(borderThick, picOuterH, 0.1, -picOuterW / 2 + borderThick / 2, 0, 0.03, walnutDarkMat, false, true, frameGroup);
+    addBox(borderThick, picOuterH, 0.1, picOuterW / 2 - borderThick / 2, 0, 0.03, walnutDarkMat, false, true, frameGroup);
+
+    // Crisp inner brass fillet trim
+    const fillet = 0.032;
+    addBox(picInnerW + fillet * 2, fillet, 0.05, 0, picInnerH / 2 + fillet / 2, 0.042, brassMat, false, false, frameGroup);
+    addBox(picInnerW + fillet * 2, fillet, 0.05, 0, -picInnerH / 2 - fillet / 2, 0.042, brassMat, false, false, frameGroup);
+    addBox(fillet, picInnerH, 0.05, -picInnerW / 2 - fillet / 2, 0, 0.042, brassMat, false, false, frameGroup);
+    addBox(fillet, picInnerH, 0.05, picInnerW / 2 + fillet / 2, 0, 0.042, brassMat, false, false, frameGroup);
+
+    // Subtle warm placeholder canvas when folder is empty or loading
+    const placeholderCanvas = document.createElement('canvas');
+    placeholderCanvas.width = 512;
+    placeholderCanvas.height = 384;
+    const pctx = placeholderCanvas.getContext('2d');
+    if (pctx) {
+      const grad = pctx.createLinearGradient(0, 0, 512, 384);
+      grad.addColorStop(0, '#2e241d');
+      grad.addColorStop(1, '#1d1612');
+      pctx.fillStyle = grad;
+      pctx.fillRect(0, 0, 512, 384);
+      pctx.strokeStyle = 'rgba(217, 172, 86, 0.35)';
+      pctx.lineWidth = 4;
+      pctx.strokeRect(24, 24, 464, 336);
+      pctx.fillStyle = 'rgba(235, 215, 180, 0.55)';
+      pctx.font = '600 22px Georgia, serif';
+      pctx.textAlign = 'center';
+      pctx.textBaseline = 'middle';
+      pctx.fillText('pictures/', 256, 192);
+    }
+    const placeholderTex = track(new THREE.CanvasTexture(placeholderCanvas));
+    placeholderTex.colorSpace = THREE.SRGBColorSpace;
+
+    const picMat = track(
+      new THREE.MeshStandardMaterial({
+        map: placeholderTex,
+        roughness: 0.42,
+        metalness: 0.04,
+      })
+    );
+    const picMesh = new THREE.Mesh(track(new THREE.PlaneGeometry(picInnerW, picInnerH)), picMat);
+    picMesh.position.set(0, 0, 0.048);
+    picMesh.receiveShadow = true;
+    frameGroup.add(picMesh);
+
+    wallPictureSlots.push({
+      mesh: picMesh,
+      material: picMat,
+      aspect: picInnerW / picInnerH,
+      currentUrl: null,
+      activeTexture: null,
+    });
+
+    // Brass museum picture light / sconce centered cleanly above each framed painting
     const sconce = new THREE.Group();
-    sconce.position.set(8.52, 4.15, sz);
+    sconce.position.set(8.52, picCenterY + picOuterH / 2 + 0.36, pz);
     group.add(sconce);
-    addBox(0.08, 0.45, 0.18, 0, 0, 0, brassMat, false, false, sconce);
-    const bulb = new THREE.Mesh(
-      track(new THREE.CylinderGeometry(0.1, 0.14, 0.26, 12)),
+    addBox(0.08, 0.16, 0.24, 0, 0, 0, brassMat, false, false, sconce);
+    addBox(0.32, 0.04, 0.04, -0.16, 0.02, 0, brassMat, false, false, sconce);
+    const barShade = new THREE.Mesh(
+      track(new THREE.CylinderGeometry(0.055, 0.055, 0.96, 12)),
+      brassMat
+    );
+    barShade.rotation.x = Math.PI / 2;
+    barShade.position.set(-0.32, -0.02, 0);
+    sconce.add(barShade);
+    const bulbStrip = new THREE.Mesh(
+      track(new THREE.BoxGeometry(0.06, 0.03, 0.86)),
       track(
         new THREE.MeshStandardMaterial({
-          color: 0xffe4ad,
-          emissive: 0xffb85c,
-          emissiveIntensity: 1.15,
+          color: 0xffe9bf,
+          emissive: 0xffc36b,
+          emissiveIntensity: 1.25,
           roughness: 0.2,
         })
       )
     );
-    bulb.position.set(-0.22, 0.12, 0);
-    sconce.add(bulb);
+    bulbStrip.position.set(-0.3, -0.065, 0);
+    sconce.add(bulbStrip);
   }
 
   // Grand framed courtroom brass seal above the Judge's bench with carved walnut backing
@@ -727,6 +820,7 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     chandelierLights,
     dustMotes,
     dustBasePositions,
+    wallPictureSlots,
     disposables,
   };
 }

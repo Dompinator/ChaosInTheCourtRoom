@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
@@ -14,6 +15,25 @@ async function start() {
 
   const server = http.createServer(app);
   const courtroomServer = new CourtroomServer();
+  const picturesDir = path.resolve(process.cwd(), 'pictures');
+
+  // Serve root pictures/ folder directly so adding/removing images takes effect immediately
+  app.use('/pictures', express.static(picturesDir));
+
+  app.get('/api/pictures', (_req, res) => {
+    try {
+      const files = fs.existsSync(picturesDir)
+        ? fs
+            .readdirSync(picturesDir)
+            .filter((f) => /\.(png|jpe?g)$/i.test(f) && !f.startsWith('.'))
+            .sort()
+            .map((f) => `pictures/${encodeURIComponent(f)}`)
+        : [];
+      res.json({ pictures: files });
+    } catch {
+      res.json({ pictures: [] });
+    }
+  });
 
   // REST API for public active lobby list
   app.get('/api/lobbies', (_req, res) => {

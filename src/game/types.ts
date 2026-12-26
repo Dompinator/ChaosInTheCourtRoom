@@ -248,6 +248,7 @@ export interface RoomSnapshot {
   props: PhysicsPropState[];
   feed: ChatFeedItem[];
   lieDetector: LieDetectorState | null;
+  wallPictures?: string[];
   serverTime: number;
 }
 

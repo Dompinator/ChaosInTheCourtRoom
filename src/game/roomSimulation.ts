@@ -19,6 +19,7 @@ import {
   type VerdictRecord,
   type WitnessSide,
 } from './types';
+import { getBundledWallPictures, pickRandomWallPictures } from './wallPictures';
 
 const OUTFIT_PALETTE = [
   '#354f6b',
@@ -179,6 +180,7 @@ export class BrowserRoomSimulation {
   private feed: ChatFeedItem[] = [];
   private lieDetector: LieDetectorState | null = null;
   private lieDetectorPending: 'truth' | 'lie' | null = null;
+  private wallPictures: string[] = [];
   private controlledBySender = new Map<string, string>();
   private transport: RoomTransportCallbacks;
   private tickTimer: ReturnType<typeof setInterval>;
@@ -189,6 +191,7 @@ export class BrowserRoomSimulation {
     this.roomCode = roomCode;
     this.roomName = sanitizeText(roomName, 36) || `Courtroom ${roomCode}`;
     this.transport = transport;
+    this.wallPictures = pickRandomWallPictures(getBundledWallPictures(), 3);
     this.tickTimer = setInterval(() => this.tick(), 50);
   }
 
@@ -1552,7 +1555,9 @@ export class BrowserRoomSimulation {
       case 'prop:resetAll': {
         for (const p of this.players.values()) p.heldPropId = null;
         this.props = createInitialCourtProps();
+        this.wallPictures = pickRandomWallPictures(getBundledWallPictures(), 3);
         this.transport.broadcast({ type: 'props:full', props: Array.from(this.props.values()) });
+        this.broadcastSnapshot();
         return;
       }
 
@@ -1689,6 +1694,7 @@ export class BrowserRoomSimulation {
       props: Array.from(this.props.values()),
       feed: this.feed,
       lieDetector: this.lieDetector,
+      wallPictures: this.wallPictures,
       serverTime: Date.now(),
     };
   }

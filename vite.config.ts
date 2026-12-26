@@ -10,6 +10,48 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // Scans root "pictures/" folder for .png/.jpg images, exposes virtual:pictures-manifest,
+      // and copies them into dist/pictures/ for GitHub Pages static builds.
+      {
+        name: 'pictures-manifest-plugin',
+        resolveId(id: string) {
+          if (id === 'virtual:pictures-manifest') return '\0virtual:pictures-manifest';
+          return null;
+        },
+        load(id: string) {
+          if (id !== '\0virtual:pictures-manifest') return null;
+          const picsDir = path.resolve(__dirname, 'pictures');
+          let files: string[] = [];
+          if (fs.existsSync(picsDir)) {
+            files = fs
+              .readdirSync(picsDir)
+              .filter((f) => /\.(png|jpe?g)$/i.test(f) && !f.startsWith('.'))
+              .sort()
+              .map((f) => `pictures/${encodeURIComponent(f)}`);
+          }
+          return `export default ${JSON.stringify(files)};`;
+        },
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const picsDir = path.resolve(__dirname, 'pictures');
+          const distPics = path.resolve(__dirname, 'dist/pictures');
+          if (!fs.existsSync(picsDir) || !fs.existsSync(path.resolve(__dirname, 'dist'))) {
+            return;
+          }
+          fs.mkdirSync(distPics, {recursive: true});
+          const files = fs
+            .readdirSync(picsDir)
+            .filter((f) => /\.(png|jpe?g)$/i.test(f) && !f.startsWith('.'))
+            .sort();
+          for (const f of files) {
+            fs.copyFileSync(path.join(picsDir, f), path.join(distPics, f));
+          }
+          fs.writeFileSync(
+            path.join(distPics, 'manifest.json'),
+            JSON.stringify({pictures: files.map((f) => `pictures/${encodeURIComponent(f)}`)}, null, 2)
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

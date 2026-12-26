@@ -17,6 +17,7 @@ import type {
 } from './types';
 import { COURTROOM_BOUNDS } from './types';
 import type { VoiceChatManager } from './voiceChat';
+import { getBundledWallPictures, pickRandomWallPictures, resolveWallPictureUrl } from './wallPictures';
 
 export interface EngineCallbacks {
   send: (msg: ClientMessage) => void;
@@ -130,6 +131,8 @@ export class CourtroomEngine {
   private orbitCamActive = false;
   private orbitCamYaw = 0;
   private orbitCamPitch = -0.14;
+  private textureLoader = new THREE.TextureLoader();
+  private wallPictureLoadSeq = 0;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks, audio: CourtroomAudio) {
     this.container = container;
@@ -196,6 +199,8 @@ export class CourtroomEngine {
     this.lieDetectorVisual = createLieDetectorVisual();
     this.scene.add(this.lieDetectorVisual.group);
     this.effects = new CourtroomEffects(this.scene, this.textures);
+    // Show 3 random pictures from /pictures on the live main menu courtroom immediately
+    this.syncWallPictures(pickRandomWallPictures(getBundledWallPictures(), 3));
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -289,6 +294,9 @@ export class CourtroomEngine {
   public applySnapshot(snapshot: RoomSnapshot): void {
     this.activeCalledWitnessId = snapshot.activeLawsuit?.calledWitnessId ?? null;
     this.lieDetectorState = snapshot.lieDetector ?? null;
+    if (Array.isArray(snapshot.wallPictures)) {
+      this.syncWallPictures(snapshot.wallPictures);
+    }
 
     // Sync players
     const aliveIds = new Set<string>();
@@ -1449,6 +1457,12 @@ export class CourtroomEngine {
     this.cleanupEvents();
     this.clearEntities();
     this.lieDetectorVisual.dispose();
+    for (const slot of this.courtroom.wallPictureSlots) {
+      if (slot.activeTexture) {
+        slot.activeTexture.dispose();
+        slot.activeTexture = null;
+      }
+    }
     this.effects.dispose();
     this.courtroom.disposables.forEach((d) => d.dispose());
     this.textures.dispose();
@@ -1456,5 +1470,54 @@ export class CourtroomEngine {
     if (this.renderer.domElement.parentNode) {
       this.renderer.domElement.parentNode.removeChild(this.renderer.domElement);
     }
+  }
+
+  public syncWallPictures(entries: string[]): void {
+    const seq = ++this.wallPictureLoadSeq;
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.courtroom.wallPictureSlots.forEach((slot, idx) => {
+      const entry = entries[idx];
+      const nextUrl = entry ? resolveWallPictureUrl(entry) : null;
+      if (!nextUrl || nextUrl === slot.currentUrl) return;
+      slot.currentUrl = nextUrl;
+      this.textureLoader.load(
+        nextUrl,
+        (tex) => {
+          if (this.disposed || slot.currentUrl !== nextUrl || seq > this.wallPictureLoadSeq) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.anisotropy = Math.min(8, maxAniso);
+          tex.wrapS = THREE.ClampToEdgeWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          // Aspect-preserving cover crop so any portrait, square, or wide image never stretches
+          const img = tex.image as HTMLImageElement | undefined;
+          const imgW = img?.naturalWidth || img?.width || 4;
+          const imgH = img?.naturalHeight || img?.height || 3;
+          const imgAspect = imgW / Math.max(1, imgH);
+          const frameAspect = slot.aspect;
+          if (imgAspect > frameAspect) {
+            const repeatX = frameAspect / imgAspect;
+            tex.repeat.set(repeatX, 1);
+            tex.offset.set((1 - repeatX) * 0.5, 0);
+          } else {
+            const repeatY = imgAspect / frameAspect;
+            tex.repeat.set(1, repeatY);
+            tex.offset.set(0, (1 - repeatY) * 0.5);
+          }
+          if (slot.activeTexture) {
+            slot.activeTexture.dispose();
+          }
+          slot.activeTexture = tex;
+          slot.material.map = tex;
+          slot.material.needsUpdate = true;
+        },
+        undefined,
+        () => {
+          // Keep current/placeholder canvas quietly if an image fails to load
+        }
+      );
+    });
   }
 }

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   COURTROOM_BOUNDS,
@@ -66,6 +68,31 @@ interface RoomState {
   feed: ChatFeedItem[];
   lieDetector: LieDetectorState | null;
   lieDetectorPending: 'truth' | 'lie' | null;
+  wallPictures: string[];
+}
+
+function pickRandomWallPicturesFromDisk(count = 3): string[] {
+  try {
+    const picsDir = path.resolve(process.cwd(), 'pictures');
+    if (!fs.existsSync(picsDir)) return [];
+    const files = fs
+      .readdirSync(picsDir)
+      .filter((f) => /\.(png|jpe?g)$/i.test(f) && !f.startsWith('.'))
+      .sort()
+      .map((f) => `pictures/${encodeURIComponent(f)}`);
+    if (files.length === 0) return [];
+    const shuffled = [...files];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    if (shuffled.length >= count) return shuffled.slice(0, count);
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) out.push(shuffled[i % shuffled.length]);
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function makeId(prefix = 'id'): string {
@@ -287,6 +314,7 @@ export class CourtroomServer {
       feed: [],
       lieDetector: null,
       lieDetectorPending: null,
+      wallPictures: pickRandomWallPicturesFromDisk(3),
     };
     this.rooms.set(roomCode, room);
     return room;
@@ -1650,15 +1678,17 @@ export class CourtroomServer {
           p.heldPropId = null;
         }
         room.props = createInitialProps();
+        room.wallPictures = pickRandomWallPicturesFromDisk(3);
         this.broadcast(room, { type: 'props:full', props: Array.from(room.props.values()) });
         this.pushFeed(room, {
           id: makeId('msg'),
           senderName: player.name,
           senderRole: player.role,
-          text: 'Tidied up the courtroom furniture.',
+          text: 'Reset the courtroom and rotated the 3 wall pictures.',
           kind: 'system',
           timestamp: Date.now(),
         });
+        this.broadcastSnapshot(room);
         return;
       }
 
@@ -2044,6 +2074,7 @@ export class CourtroomServer {
       props: Array.from(room.props.values()),
       feed: room.feed,
       lieDetector: room.lieDetector,
+      wallPictures: room.wallPictures,
       serverTime: Date.now(),
     };
   }
