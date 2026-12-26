@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { CourtroomTextureSet } from './proceduralTextures';
-import { COURTROOM_BOUNDS } from './types';
+import { COURTROOM_BOUNDS, type CourtroomFireState } from './types';
 
 interface LiquidDrop {
   active: boolean;
@@ -57,12 +57,36 @@ interface ShockwaveRing {
   maxScale: number;
 }
 
+interface FireEmitter {
+  x: number;
+  y: number;
+  z: number;
+  baseScale: number;
+  heightScale: number;
+  phase: number;
+  distNorm: number; // 0 = origin, 1 = farthest corner
+}
+
+interface FireEmber {
+  x: number;
+  y: number;
+  z: number;
+  vy: number;
+  driftPhase: number;
+  emitterIdx: number;
+  age: number;
+  life: number;
+}
+
 const MAX_DROPS = 260;
 const MAX_DECALS = 38;
+const MAX_FIRE_FLAMES = 176;
+const MAX_FIRE_EMBERS = 96;
 const _mat4 = new THREE.Matrix4();
 const _quat = new THREE.Quaternion();
 const _pos = new THREE.Vector3();
 const _scale = new THREE.Vector3();
+const _euler = new THREE.Euler();
 
 /**
  * Manages dramatic visual effects:
@@ -91,6 +115,21 @@ export class CourtroomEffects {
   private decalGeo: THREE.PlaneGeometry;
   private puffGeo: THREE.SphereGeometry;
   private bloodEnabled = true;
+
+  // Spreading courtroom Molotov fire system
+  private fireState: CourtroomFireState | null = null;
+  private fireServerOffsetMs = 0;
+  private fireIntensity = 0;
+  private fireOuterMesh: THREE.InstancedMesh;
+  private fireCoreMesh: THREE.InstancedMesh;
+  private fireEmberMesh: THREE.InstancedMesh;
+  private fireOuterMat: THREE.MeshBasicMaterial;
+  private fireCoreMat: THREE.MeshBasicMaterial;
+  private fireEmberMat: THREE.MeshBasicMaterial;
+  private fireLights: THREE.PointLight[] = [];
+  private fireEmitters: FireEmitter[] = [];
+  private fireEmbers: FireEmber[] = [];
+  private fireGlowDecal: THREE.Mesh | null = null;
 
   public shakeAmount = 0;
 
@@ -153,6 +192,74 @@ export class CourtroomEffects {
     );
     this.decalGeo = new THREE.PlaneGeometry(1, 1);
     this.puffGeo = new THREE.SphereGeometry(0.18, 8, 8);
+
+    // Instanced spreading courtroom flames (outer orange-red + inner hot yellow core + embers)
+    const flameOuterGeo = new THREE.ConeGeometry(0.62, 2.2, 7, 1, false);
+    flameOuterGeo.translate(0, 1.0, 0); // Pivot at ground
+    this.fireOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xff5200,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.fireOuterMesh = new THREE.InstancedMesh(flameOuterGeo, this.fireOuterMat, MAX_FIRE_FLAMES);
+    this.fireOuterMesh.frustumCulled = false;
+    this.fireOuterMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.fireOuterMesh.visible = false;
+
+    const flameCoreGeo = new THREE.ConeGeometry(0.36, 1.48, 6, 1, false);
+    flameCoreGeo.translate(0, 0.68, 0);
+    this.fireCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xffdc6b,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.fireCoreMesh = new THREE.InstancedMesh(flameCoreGeo, this.fireCoreMat, MAX_FIRE_FLAMES);
+    this.fireCoreMesh.frustumCulled = false;
+    this.fireCoreMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.fireCoreMesh.visible = false;
+
+    const emberGeo = new THREE.SphereGeometry(0.055, 5, 5);
+    this.fireEmberMat = new THREE.MeshBasicMaterial({
+      color: 0xffc44d,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.fireEmberMesh = new THREE.InstancedMesh(emberGeo, this.fireEmberMat, MAX_FIRE_EMBERS);
+    this.fireEmberMesh.frustumCulled = false;
+    this.fireEmberMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.fireEmberMesh.visible = false;
+
+    _mat4.makeScale(0, 0, 0);
+    for (let i = 0; i < MAX_FIRE_FLAMES; i++) {
+      this.fireOuterMesh.setMatrixAt(i, _mat4);
+      this.fireCoreMesh.setMatrixAt(i, _mat4);
+    }
+    for (let i = 0; i < MAX_FIRE_EMBERS; i++) {
+      this.fireEmberMesh.setMatrixAt(i, _mat4);
+    }
+    this.scene.add(this.fireOuterMesh);
+    this.scene.add(this.fireCoreMesh);
+    this.scene.add(this.fireEmberMesh);
+
+    const lightPositions: Array<[number, number, number]> = [
+      [0, 2.6, 0],
+      [-4.2, 2.2, -5.2],
+      [4.2, 2.2, 4.8],
+    ];
+    for (const [lx, ly, lz] of lightPositions) {
+      const pl = new THREE.PointLight(0xff6b1a, 0, 26, 1.4);
+      pl.position.set(lx, ly, lz);
+      this.scene.add(pl);
+      this.fireLights.push(pl);
+    }
   }
 
   public setBloodEnabled(enabled: boolean): void {
@@ -467,6 +574,210 @@ export class CourtroomEffects {
     }
   }
 
+  public getFireIntensity(): number {
+    return this.fireIntensity;
+  }
+
+  public clearFire(): void {
+    this.fireState = null;
+    this.fireIntensity = 0;
+    this.fireOuterMesh.visible = false;
+    this.fireCoreMesh.visible = false;
+    this.fireEmberMesh.visible = false;
+    for (const pl of this.fireLights) pl.intensity = 0;
+    if (this.fireGlowDecal) {
+      this.scene.remove(this.fireGlowDecal);
+      (this.fireGlowDecal.material as THREE.Material).dispose();
+      this.fireGlowDecal = null;
+    }
+    this.fireEmitters = [];
+    this.fireEmbers = [];
+  }
+
+  public startMolotovFire(fire: CourtroomFireState, playBurst = true, serverTime?: number): void {
+    if (typeof serverTime === 'number') {
+      this.fireServerOffsetMs = serverTime - Date.now();
+    }
+    if (
+      this.fireState &&
+      this.fireState.startedAt === fire.startedAt &&
+      this.fireState.originX === fire.originX &&
+      this.fireState.originZ === fire.originZ
+    ) {
+      return;
+    }
+
+    this.clearFire();
+    this.fireState = { ...fire };
+
+    const ox = fire.originX;
+    const oy = Math.max(0.05, fire.originY);
+    const oz = fire.originZ;
+
+    // Build emitter layout spanning the entire courtroom floor, furniture, and base of walls
+    const emitters: FireEmitter[] = [];
+    const pushEmitter = (x: number, y: number, z: number, baseScale: number, heightScale: number) => {
+      if (emitters.length >= MAX_FIRE_FLAMES) return;
+      emitters.push({
+        x,
+        y,
+        z,
+        baseScale,
+        heightScale,
+        phase: Math.random() * Math.PI * 2,
+        distNorm: 0,
+      });
+    };
+
+    // Always place a tight fiery cluster right at the shatter origin
+    pushEmitter(ox, Math.max(0.02, oy - 0.15), oz, 1.35, 1.25);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      pushEmitter(
+        THREE.MathUtils.clamp(ox + Math.cos(a) * 0.72, COURTROOM_BOUNDS.minX + 0.35, COURTROOM_BOUNDS.maxX - 0.35),
+        0.02,
+        THREE.MathUtils.clamp(oz + Math.sin(a) * 0.72, COURTROOM_BOUNDS.minZ + 0.35, COURTROOM_BOUNDS.maxZ - 0.35),
+        0.95 + Math.random() * 0.35,
+        0.95 + Math.random() * 0.35
+      );
+    }
+
+    // Main jittered courtroom grid (covers every corner from judge bench to back wall)
+    const cols = 10;
+    const rows = 12;
+    const minX = COURTROOM_BOUNDS.minX + 0.55;
+    const maxX = COURTROOM_BOUNDS.maxX - 0.55;
+    const minZ = COURTROOM_BOUNDS.minZ + 0.55;
+    const maxZ = COURTROOM_BOUNDS.maxZ - 0.55;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const fx = minX + ((c + 0.18 + Math.random() * 0.64) / cols) * (maxX - minX);
+        const fz = minZ + ((r + 0.18 + Math.random() * 0.64) / rows) * (maxZ - minZ);
+        let fy = 0.02;
+        if (Math.abs(fx) < 2.6 && fz < -6.3) fy = 0.48; // Judge dais riser
+        else if (fx < -2.4 && fx > -4.6 && fz < -5.2 && fz > -7.2) fy = 0.35; // Witness stand
+        pushEmitter(fx, fy, fz, 0.85 + Math.random() * 0.55, 0.75 + Math.random() * 0.68);
+      }
+    }
+
+    // Elevated flames licking across the Judge's bench, counsel tables, and wall baseboards
+    const accentSpots: Array<[number, number, number]> = [
+      [-1.3, 1.32, -6.5],
+      [0, 1.35, -6.45],
+      [1.3, 1.32, -6.5],
+      [-3.1, 0.82, -2.5],
+      [-2.2, 0.82, -2.5],
+      [2.2, 0.82, -2.5],
+      [3.1, 0.82, -2.5],
+      [-3.5, 1.0, -5.8],
+      [-3.2, 0.82, 2.8],
+      [0, 0.82, 2.8],
+      [3.2, 0.82, 2.8],
+      [-3.2, 0.82, 5.8],
+      [0, 0.82, 5.8],
+      [3.2, 0.82, 5.8],
+      [-7.7, 0.4, -5.0],
+      [-7.7, 0.4, 0],
+      [-7.7, 0.4, 5.0],
+      [7.7, 0.4, -5.0],
+      [7.7, 0.4, 0],
+      [7.7, 0.4, 5.0],
+      [-3.5, 0.4, -9.4],
+      [3.5, 0.4, -9.4],
+      [-3.5, 0.4, 9.6],
+      [3.5, 0.4, 9.6],
+    ];
+    for (const [ax, ay, az] of accentSpots) {
+      pushEmitter(ax, ay, az, 0.85 + Math.random() * 0.38, 0.9 + Math.random() * 0.52);
+    }
+
+    // Normalize distance so fire reaches the very farthest corner right as spreadProgress hits 1.0 (~60s)
+    let maxDist = 1;
+    for (const e of emitters) {
+      const d = Math.hypot(e.x - ox, e.z - oz);
+      if (d > maxDist) maxDist = d;
+    }
+    for (const e of emitters) {
+      e.distNorm = Math.hypot(e.x - ox, e.z - oz) / maxDist;
+    }
+    this.fireEmitters = emitters;
+
+    // Rising glowing embers recycled across lit zones
+    this.fireEmbers = [];
+    for (let i = 0; i < MAX_FIRE_EMBERS; i++) {
+      const emIdx = Math.floor(Math.random() * emitters.length);
+      const em = emitters[emIdx];
+      this.fireEmbers.push({
+        x: em.x,
+        y: em.y + Math.random() * 4.0,
+        z: em.z,
+        vy: 1.4 + Math.random() * 2.2,
+        driftPhase: Math.random() * Math.PI * 2,
+        emitterIdx: emIdx,
+        age: Math.random() * 3.0,
+        life: 1.8 + Math.random() * 2.4,
+      });
+    }
+
+    // Expanding fiery floor glow pool
+    const tex = this.textures.splatterTextures[0];
+    const glowMat = new THREE.MeshBasicMaterial({
+      map: tex,
+      color: 0xff5a14,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    const glow = new THREE.Mesh(this.decalGeo, glowMat);
+    glow.rotation.x = -Math.PI / 2;
+    glow.position.set(ox, 0.036, oz);
+    glow.scale.set(2.2, 2.2, 1);
+    this.scene.add(glow);
+    this.fireGlowDecal = glow;
+
+    this.fireLights[0].position.set(ox, Math.max(1.8, oy + 1.4), oz);
+    this.fireOuterMesh.visible = true;
+    this.fireCoreMesh.visible = true;
+    this.fireEmberMesh.visible = true;
+
+    // Shatter splash: green glass shards + roaring ignition fireball puffs
+    if (playBurst) {
+      this.shakeAmount = Math.max(this.shakeAmount, 0.55);
+      for (let i = 0; i < 42; i++) {
+        const isGlass = i < 14;
+        const isCore = i >= 14 && i < 24;
+        const mat = new THREE.MeshStandardMaterial({
+          color: isGlass ? 0x3ba84b : isCore ? 0xffe47a : 0xff6200,
+          emissive: isGlass ? 0x0b3312 : isCore ? 0xffae00 : 0xff2a00,
+          emissiveIntensity: isGlass ? 0.4 : isCore ? 3.2 : 2.3,
+          roughness: isGlass ? 0.14 : 0.3,
+          transparent: true,
+          opacity: isGlass ? 0.85 : 0.94,
+        });
+        const mesh = new THREE.Mesh(this.puffGeo, mat);
+        mesh.position.set(ox, oy + 0.15, oz);
+        const a = Math.random() * Math.PI * 2;
+        const spd = isGlass ? 3.2 + Math.random() * 5.2 : 1.0 + Math.random() * 3.8;
+        mesh.scale.setScalar(isGlass ? 0.22 + Math.random() * 0.22 : 0.85 + Math.random() * 0.95);
+        this.scene.add(mesh);
+        this.puffs.push({
+          mesh,
+          vx: Math.cos(a) * spd,
+          vy: isGlass ? 2.4 + Math.random() * 3.8 : 2.0 + Math.random() * 4.2,
+          vz: Math.sin(a) * spd,
+          grow: isGlass ? -0.05 : 2.4,
+          age: 0,
+          life: isGlass ? 0.8 + Math.random() * 0.45 : 0.55 + Math.random() * 0.45,
+          gravity: isGlass ? 16.0 : -2.6,
+        });
+      }
+    }
+  }
+
   public spawnConfettiBlast(
     x: number,
     y: number,
@@ -745,10 +1056,137 @@ export class CourtroomEffects {
       const t = pf.age / pf.life;
       (pf.mesh.material as THREE.MeshStandardMaterial).opacity = Math.max(0, 1 - t * t);
     }
+
+    // Update spreading courtroom Molotov fire
+    if (this.fireState) {
+      const f = this.fireState;
+      const nowServer = Date.now() + this.fireServerOffsetMs;
+      const elapsedMs = Math.max(0, nowServer - f.startedAt);
+      const spreadEnd = f.spreadDurationMs;
+      const holdEnd = spreadEnd + f.holdDurationMs;
+      const totalEnd = holdEnd + f.fadeDurationMs;
+
+      if (elapsedMs >= totalEnd) {
+        this.clearFire();
+      } else {
+        // 0..1 spread across the entire courtroom over ~1 minute
+        const spreadProgress = Math.min(1, elapsedMs / Math.max(1, spreadEnd));
+        // Slowly lowers and fades away after the entire courtroom is engulfed
+        const fadeMultiplier =
+          elapsedMs <= holdEnd
+            ? 1
+            : Math.max(0, 1 - (elapsedMs - holdEnd) / Math.max(1, f.fadeDurationMs));
+        const smoothFade = fadeMultiplier * fadeMultiplier * (3 - 2 * fadeMultiplier);
+
+        let litCount = 0;
+        for (let i = 0; i < this.fireEmitters.length; i++) {
+          const em = this.fireEmitters[i];
+          const igniteAt = em.distNorm * 0.90;
+          if (spreadProgress < igniteAt) {
+            _mat4.makeScale(0, 0, 0);
+            this.fireOuterMesh.setMatrixAt(i, _mat4);
+            this.fireCoreMesh.setMatrixAt(i, _mat4);
+            continue;
+          }
+          litCount++;
+          const localRamp = Math.min(1, (spreadProgress - igniteAt) / 0.085);
+          const lifeScale = localRamp * smoothFade;
+          const flick1 = 0.84 + Math.sin(elapsed * 9.5 + em.phase) * 0.14 + Math.sin(elapsed * 16.3 + em.phase * 1.7) * 0.08;
+          const flick2 = 0.82 + Math.cos(elapsed * 11.2 + em.phase * 2.1) * 0.16;
+          const swayX = Math.sin(elapsed * 4.2 + em.phase) * 0.09;
+          const swayZ = Math.cos(elapsed * 3.8 + em.phase * 1.3) * 0.09;
+
+          const w = em.baseScale * (0.45 + 0.55 * lifeScale);
+          const h = em.heightScale * lifeScale * flick1 * (0.85 + spreadProgress * 0.55);
+
+          _pos.set(em.x, em.y, em.z);
+          _euler.set(swayZ, em.phase + Math.sin(elapsed * 2.1 + em.phase) * 0.3, swayX);
+          _quat.setFromEuler(_euler);
+          _scale.set(w, Math.max(0.001, h), w);
+          _mat4.compose(_pos, _quat, _scale);
+          this.fireOuterMesh.setMatrixAt(i, _mat4);
+
+          _scale.set(w * 0.86, Math.max(0.001, h * flick2 * 0.94), w * 0.86);
+          _mat4.compose(_pos, _quat, _scale);
+          this.fireCoreMesh.setMatrixAt(i, _mat4);
+        }
+        this.fireOuterMesh.instanceMatrix.needsUpdate = true;
+        this.fireCoreMesh.instanceMatrix.needsUpdate = true;
+
+        this.fireOuterMat.opacity = 0.78 * Math.min(1, smoothFade * 1.15);
+        this.fireCoreMat.opacity = 0.85 * Math.min(1, smoothFade * 1.15);
+        this.fireEmberMat.opacity = 0.92 * smoothFade;
+
+        const litFraction = this.fireEmitters.length > 0 ? litCount / this.fireEmitters.length : 0;
+        this.fireIntensity = Math.max(0, Math.min(1, litFraction * smoothFade));
+
+        // Update drifting embers rising from lit emitters
+        for (let i = 0; i < this.fireEmbers.length; i++) {
+          const eb = this.fireEmbers[i];
+          eb.age += dt;
+          const em = this.fireEmitters[eb.emitterIdx];
+          const emLit = em && spreadProgress >= em.distNorm * 0.90;
+          if (!emLit || eb.age >= eb.life) {
+            if (em && litCount > 0) {
+              // Pick a lit emitter to respawn from
+              let pick = Math.floor(Math.random() * this.fireEmitters.length);
+              for (let tries = 0; tries < 6; tries++) {
+                if (spreadProgress >= this.fireEmitters[pick].distNorm * 0.90) break;
+                pick = Math.floor(Math.random() * this.fireEmitters.length);
+              }
+              eb.emitterIdx = pick;
+              const src = this.fireEmitters[pick];
+              eb.x = src.x + (Math.random() - 0.5) * 0.9;
+              eb.y = src.y + 0.35;
+              eb.z = src.z + (Math.random() - 0.5) * 0.9;
+              eb.age = 0;
+              eb.life = 1.6 + Math.random() * 2.2;
+            }
+            _mat4.makeScale(0, 0, 0);
+            this.fireEmberMesh.setMatrixAt(i, _mat4);
+            continue;
+          }
+          eb.y += eb.vy * dt;
+          eb.x += Math.sin(elapsed * 3.1 + eb.driftPhase) * 0.55 * dt;
+          eb.z += Math.cos(elapsed * 2.7 + eb.driftPhase) * 0.55 * dt;
+          const eFade = (1 - eb.age / eb.life) * smoothFade;
+          _pos.set(eb.x, eb.y, eb.z);
+          _quat.identity();
+          _scale.setScalar(Math.max(0.001, (0.65 + 0.65 * eFade) * smoothFade));
+          _mat4.compose(_pos, _quat, _scale);
+          this.fireEmberMesh.setMatrixAt(i, _mat4);
+        }
+        this.fireEmberMesh.instanceMatrix.needsUpdate = true;
+
+        // Flickering warm courtroom firelights scaling with engulf progress
+        const lightFlick = 0.85 + Math.sin(elapsed * 14.3) * 0.1 + Math.cos(elapsed * 23.7) * 0.06;
+        this.fireLights[0].intensity = (24 + litFraction * 44) * smoothFade * lightFlick;
+        this.fireLights[1].intensity = litFraction * 36 * smoothFade * (0.9 + Math.sin(elapsed * 12.1 + 1.4) * 0.12);
+        this.fireLights[2].intensity = litFraction * 36 * smoothFade * (0.9 + Math.cos(elapsed * 10.8 + 2.3) * 0.12);
+
+        if (this.fireGlowDecal) {
+          const glowRadius = 2.6 + spreadProgress * 22.0;
+          this.fireGlowDecal.scale.set(glowRadius, glowRadius, 1);
+          (this.fireGlowDecal.material as THREE.MeshBasicMaterial).opacity = 0.36 * smoothFade;
+        }
+      }
+    }
   }
 
   public dispose(): void {
     this.clearBlood();
+    this.clearFire();
+    this.scene.remove(this.fireOuterMesh);
+    this.fireOuterMesh.geometry.dispose();
+    this.fireOuterMat.dispose();
+    this.scene.remove(this.fireCoreMesh);
+    this.fireCoreMesh.geometry.dispose();
+    this.fireCoreMat.dispose();
+    this.scene.remove(this.fireEmberMesh);
+    this.fireEmberMesh.geometry.dispose();
+    this.fireEmberMat.dispose();
+    for (const pl of this.fireLights) this.scene.remove(pl);
+    this.fireLights = [];
     for (const p of this.papers) this.scene.remove(p.mesh);
     this.papers = [];
     for (const pf of this.puffs) {

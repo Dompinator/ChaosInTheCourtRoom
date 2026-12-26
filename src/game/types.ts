@@ -47,6 +47,7 @@ export type PhysicsPropKind =
   | EvidencePropKind
   | 'tomato'
   | 'dynamite'
+  | 'molotov'
   | 'confetti_cannon'
   | 'megaphone'
   | 'gavel'
@@ -109,12 +110,14 @@ export interface PlayerState {
   lastSpeechText: string | null;
   lastSpeechUntil: number;
   dynamiteCooldownUntil: number;
+  molotovCooldownUntil?: number;
   canWalk: boolean; // True when acquitted (NOT GUILTY) so defendant can stand & walk around freely
   activeEmote: EmoteKind | null;
   emoteUntil: number;
   skin: PlayerSkin;
   megaphoneActive: boolean;
   magnetSuspended: boolean;
+  needsRoleChoice?: boolean;
   joinedAt: number;
 }
 
@@ -130,6 +133,21 @@ export interface LieDetectorState {
   result: 'truth' | 'lie' | null;
   rollId: number;
   testingUntil: number;
+}
+
+export interface BribeState {
+  active: boolean;
+  targetId: string;
+  targetName: string;
+  judgeId: string;
+  judgeName: string;
+  startedAt: number;
+  amount: number | null;
+  completedAt: number | null;
+  goalX: number;
+  goalY: number;
+  goalZ: number;
+  goalYaw: number;
 }
 
 export interface EvidenceItem {
@@ -248,8 +266,36 @@ export interface RoomSnapshot {
   props: PhysicsPropState[];
   feed: ChatFeedItem[];
   lieDetector: LieDetectorState | null;
+  bribe?: BribeState | null;
+  fire?: CourtroomFireState | null;
+  paparazzi?: PaparazziEventState | null;
   wallPictures?: string[];
   serverTime: number;
+}
+
+export interface PaparazziEventState {
+  active: boolean;
+  targetId: string;
+  targetName: string;
+  x: number;
+  y: number;
+  z: number;
+  startedAt: number;
+  durationMs: number;
+  booAtMs: number;
+  exploded: boolean;
+}
+
+export interface CourtroomFireState {
+  active: boolean;
+  originX: number;
+  originY: number;
+  originZ: number;
+  startedAt: number;
+  spreadDurationMs: number;
+  holdDurationMs: number;
+  fadeDurationMs: number;
+  thrownByName?: string;
 }
 
 export interface LobbySummary {
@@ -310,16 +356,14 @@ export const COURTROOM_SEATS: SeatDef[] = [
   { id: 'judge_throne', label: 'Judge’s Bench', roleHint: 'judge', x: 0, y: 0.88, z: -7.55, yaw: 0 },
   // Witness Stand (left of Judge facing room)
   { id: 'witness_stand', label: 'Witness Stand', roleHint: 'witness', x: -3.55, y: 0.32, z: -6.15, yaw: 0.35 },
-  // Plaintiff table (left well, looking toward Judge)
+  // Plaintiff table (left well, looking toward Judge) — 2 lawyer seats directly next to Plaintiff
   { id: 'plaintiff_seat_0', label: 'Plaintiff Seat', roleHint: 'plaintiff', x: -3.15, y: 0, z: -1.45, yaw: Math.PI },
   { id: 'plaintiff_lawyer_1', label: 'Plaintiff Counsel', roleHint: 'lawyer_plaintiff', x: -4.25, y: 0, z: -1.45, yaw: Math.PI },
   { id: 'plaintiff_lawyer_2', label: 'Plaintiff Co-Counsel', roleHint: 'lawyer_plaintiff', x: -2.05, y: 0, z: -1.45, yaw: Math.PI },
-  { id: 'plaintiff_lawyer_3', label: 'Plaintiff Aux Counsel', roleHint: 'lawyer_plaintiff', x: -5.35, y: 0, z: -1.45, yaw: Math.PI },
-  // Defendant table (right well, looking toward Judge)
+  // Defendant table (right well, looking toward Judge) — 2 lawyer seats directly next to Defendant
   { id: 'defendant_seat_0', label: 'Defendant Seat', roleHint: 'defendant', x: 3.15, y: 0, z: -1.45, yaw: Math.PI },
   { id: 'defendant_lawyer_1', label: 'Defense Counsel', roleHint: 'lawyer_defendant', x: 4.25, y: 0, z: -1.45, yaw: Math.PI },
   { id: 'defendant_lawyer_2', label: 'Defense Co-Counsel', roleHint: 'lawyer_defendant', x: 2.05, y: 0, z: -1.45, yaw: Math.PI },
-  { id: 'defendant_lawyer_3', label: 'Defense Aux Counsel', roleHint: 'lawyer_defendant', x: 5.35, y: 0, z: -1.45, yaw: Math.PI },
   // Gallery Pews (Row 1..4, left and right of aisle)
   ...[-4.6, -3.4, -2.2, 2.2, 3.4, 4.6].flatMap((x, xi) =>
     [3.35, 5.1, 6.85, 8.6].map((z, zi) => ({
@@ -375,39 +419,102 @@ export function resolveRolePlacement(
   }
 
   if (role === 'plaintiff') {
-    const seat = pickSeat(['plaintiff_seat_0', 'plaintiff_lawyer_1', 'plaintiff_lawyer_2', 'plaintiff_lawyer_3']);
+    const seat = pickSeat(['plaintiff_seat_0', 'plaintiff_lawyer_1', 'plaintiff_lawyer_2']);
     if (seat) return { seatId: seat.id, x: seat.x, y: seat.y, z: seat.z, yaw: seat.yaw };
     return { seatId: null, x: -3.15, y: 0, z: -0.25, yaw: Math.PI };
   }
 
   if (role === 'defendant') {
-    const seat = pickSeat(['defendant_seat_0', 'defendant_lawyer_1', 'defendant_lawyer_2', 'defendant_lawyer_3']);
+    const seat = pickSeat(['defendant_seat_0', 'defendant_lawyer_1', 'defendant_lawyer_2']);
     if (seat) return { seatId: seat.id, x: seat.x, y: seat.y, z: seat.z, yaw: seat.yaw };
     return { seatId: null, x: 3.15, y: 0, z: -0.25, yaw: Math.PI };
   }
 
-  if (role === 'lawyer_plaintiff') {
-    const seat = pickSeat(['plaintiff_lawyer_1', 'plaintiff_lawyer_2', 'plaintiff_lawyer_3']);
-    if (seat) return { seatId: seat.id, x: seat.x, y: seat.y, z: seat.z, yaw: seat.yaw };
-    // All plaintiff lawyer seats taken -> stand neatly behind/beside plaintiff table!
-    const standingCount = others.filter((p) => p.role === 'lawyer_plaintiff' && !p.seatedSeatId).length;
-    const col = standingCount % 6;
-    const row = Math.floor(standingCount / 6);
-    const x = Math.max(-7.2, Math.min(-1.1, -5.6 + col * 0.92));
-    const z = Math.min(2.1, -0.35 + row * 0.82);
+  const pickStandingAroundClient = (
+    side: 'plaintiff' | 'defendant',
+    standingIndex: number
+  ): RolePlacement => {
+    const cx = side === 'plaintiff' ? -3.15 : 3.15;
+    const cz = -1.45;
+    const dir = side === 'plaintiff' ? 1 : -1;
+    // Closest curated standing spots wrapping around the client & their 2 chairs (clear of table)
+    const innerRing: Array<[number, number]> = [
+      [cx, cz + 1.05],
+      [cx - dir * 1.0, cz + 0.98],
+      [cx + dir * 1.0, cz + 0.98],
+      [cx - dir * 2.15, cz + 0.15],
+      [cx + dir * 2.15, cz + 0.15],
+      [cx - dir * 2.05, cz + 1.02],
+      [cx + dir * 2.05, cz + 1.02],
+      [cx - dir * 0.55, cz + 1.85],
+      [cx + dir * 0.55, cz + 1.85],
+      [cx - dir * 1.55, cz + 1.85],
+      [cx + dir * 1.55, cz + 1.85],
+    ];
+    if (standingIndex < innerRing.length) {
+      const [rx, rz] = innerRing[standingIndex];
+      return {
+        seatId: null,
+        x: Math.max(COURTROOM_BOUNDS.minX + 0.65, Math.min(COURTROOM_BOUNDS.maxX - 0.65, rx)),
+        y: 0,
+        z: Math.max(COURTROOM_BOUNDS.minZ + 0.8, Math.min(COURTROOM_BOUNDS.maxZ - 0.8, rz)),
+        yaw: Math.PI,
+      };
+    }
+    // Infinite concentric rings around the client (skipping the counsel table footprint)
+    const tableCenterX = side === 'plaintiff' ? -3.55 : 3.55;
+    let remaining = standingIndex - innerRing.length;
+    for (let ring = 1; ring <= 24; ring++) {
+      const radius = 2.45 + ring * 0.78;
+      const count = Math.max(10, Math.floor((2 * Math.PI * radius) / 0.82));
+      for (let i = 0; i < count; i++) {
+        // Start directly behind client (+Z) and alternate outward
+        const t = i % 2 === 0 ? i / 2 : -Math.ceil(i / 2);
+        const angle = (t / count) * Math.PI * 2;
+        const x = cx + Math.sin(angle) * radius * dir;
+        const z = cz + Math.cos(angle) * radius;
+        const inTable =
+          x > tableCenterX - 2.35 &&
+          x < tableCenterX + 2.35 &&
+          z > -3.45 &&
+          z < -1.65;
+        if (inTable) continue;
+        if (
+          x < COURTROOM_BOUNDS.minX + 0.65 ||
+          x > COURTROOM_BOUNDS.maxX - 0.65 ||
+          z < COURTROOM_BOUNDS.minZ + 0.85 ||
+          z > COURTROOM_BOUNDS.maxZ - 0.65
+        ) {
+          continue;
+        }
+        if (remaining === 0) {
+          return { seatId: null, x, y: 0, z, yaw: Math.PI };
+        }
+        remaining--;
+      }
+    }
+    // Final fallback keeps every infinite lawyer inside the courtroom around the client
+    const angle = standingIndex * 2.39996;
+    const x = Math.max(
+      COURTROOM_BOUNDS.minX + 0.65,
+      Math.min(COURTROOM_BOUNDS.maxX - 0.65, cx + Math.cos(angle) * 2.6)
+    );
+    const z = Math.max(-1.1, Math.min(COURTROOM_BOUNDS.maxZ - 0.8, cz + Math.abs(Math.sin(angle)) * 3.8 + 0.9));
     return { seatId: null, x, y: 0, z, yaw: Math.PI };
+  };
+
+  if (role === 'lawyer_plaintiff') {
+    const seat = pickSeat(['plaintiff_lawyer_1', 'plaintiff_lawyer_2']);
+    if (seat) return { seatId: seat.id, x: seat.x, y: seat.y, z: seat.z, yaw: seat.yaw };
+    const standingCount = others.filter((p) => p.role === 'lawyer_plaintiff' && !p.seatedSeatId).length;
+    return pickStandingAroundClient('plaintiff', standingCount);
   }
 
   if (role === 'lawyer_defendant') {
-    const seat = pickSeat(['defendant_lawyer_1', 'defendant_lawyer_2', 'defendant_lawyer_3']);
+    const seat = pickSeat(['defendant_lawyer_1', 'defendant_lawyer_2']);
     if (seat) return { seatId: seat.id, x: seat.x, y: seat.y, z: seat.z, yaw: seat.yaw };
-    // All defense lawyer seats taken -> stand neatly behind/beside defendant table!
     const standingCount = others.filter((p) => p.role === 'lawyer_defendant' && !p.seatedSeatId).length;
-    const col = standingCount % 6;
-    const row = Math.floor(standingCount / 6);
-    const x = Math.min(7.2, Math.max(1.1, 5.6 - col * 0.92));
-    const z = Math.min(2.1, -0.35 + row * 0.82);
-    return { seatId: null, x, y: 0, z, yaw: Math.PI };
+    return pickStandingAroundClient('defendant', standingCount);
   }
 
   if (role === 'witness') {
@@ -439,6 +546,7 @@ export type ClientMessage =
   | { type: 'room:leave' }
   | { type: 'lobby:start' }
   | { type: 'room:pickMidJoinRole'; role: 'witness' | 'judge' }
+  | { type: 'role:choose'; role: 'witness' | 'lawyer_plaintiff' | 'lawyer_defendant' }
   | { type: 'player:move'; x: number; y: number; z: number; yaw: number; vy: number; isMoving: boolean; isSprinting: boolean }
   | { type: 'player:role'; role: CourtRole; witnessSide?: WitnessSide }
   | { type: 'player:sit'; seatId: string | null }
@@ -464,12 +572,15 @@ export type ClientMessage =
   | { type: 'prop:throw'; dirX: number; dirY: number; dirZ: number; power?: number }
   | { type: 'prop:knock'; propId: string; dirX: number; dirZ: number; power?: number }
   | { type: 'prop:resetAll' }
-  | { type: 'item:equip'; kind: 'tomato' | 'dynamite' | 'confetti_cannon' | 'megaphone' }
+  | { type: 'item:equip'; kind: 'tomato' | 'dynamite' | 'molotov' | 'confetti_cannon' | 'megaphone' }
   | { type: 'item:fireConfetti'; dirX: number; dirY: number; dirZ: number }
   | { type: 'item:toggleMegaphone'; active?: boolean }
   | { type: 'lieDetector:start'; targetId: string }
   | { type: 'lieDetector:trigger' }
   | { type: 'lieDetector:dismiss' }
+  | { type: 'bribe:start'; targetId: string }
+  | { type: 'bribe:submit'; amount: number }
+  | { type: 'bribe:cancel' }
   | { type: 'judge:returnBench' }
   | { type: 'judge:toggleMagnet'; targetId: string }
   | { type: 'player:emote'; emote: EmoteKind }
@@ -499,11 +610,15 @@ export type ServerMessage =
   | { type: 'effect:paperBurst'; x: number; y: number; z: number }
   | { type: 'effect:tomatoSplash'; x: number; y: number; z: number; nx: number; ny: number; nz: number }
   | { type: 'effect:dynamiteExplosion'; x: number; y: number; z: number }
+  | { type: 'effect:molotovFire'; fire: CourtroomFireState }
   | { type: 'effect:confettiBlast'; x: number; y: number; z: number; dirX: number; dirY: number; dirZ: number }
   | { type: 'effect:lieDetector'; phase: 'scan' | 'truth' | 'lie'; x: number; y: number; z: number; targetName: string; rollId: number }
+  | { type: 'effect:bribe'; targetId: string; targetName: string; judgeId: string; judgeName: string; amount: number; x: number; y: number; z: number }
   | { type: 'effect:magnet'; targetId: string; active: boolean; x: number; y: number; z: number }
   | { type: 'effect:clearBlood' }
-  | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number }
+  | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number; paparazzi?: boolean }
+  | { type: 'effect:paparazziStart'; event: PaparazziEventState }
+  | { type: 'effect:paparazziExplode'; targetId: string; targetName: string; x: number; y: number; z: number; eliminatedUntil: number }
   | { type: 'effect:witnessCalled'; witnessId: string; witnessName: string; x: number; y: number; z: number }
   | { type: 'effect:emote'; playerId: string; emote: EmoteKind; until: number }
   | { type: 'feed:item'; item: ChatFeedItem }
@@ -580,4 +695,37 @@ export function computeLieDetectorPlacement(target: PlayerState): {
   const machineYaw = Math.atan2(judgeX - machineX, judgeZ - machineZ);
 
   return { judgeX, judgeY, judgeZ, judgeYaw, machineX, machineY, machineZ, machineYaw, onDesk: false };
+}
+
+export function computeBribeSpot(target: PlayerState): {
+  judgeX: number;
+  judgeY: number;
+  judgeZ: number;
+  judgeYaw: number;
+} {
+  const clampVal = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  if (
+    target.seatedSeatId &&
+    (target.seatedSeatId.startsWith('plaintiff_') || target.seatedSeatId.startsWith('defendant_'))
+  ) {
+    const judgeX = clampVal(target.x, -5.2, 5.2);
+    const judgeY = 0;
+    const judgeZ = -3.45;
+    const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+    return { judgeX, judgeY, judgeZ, judgeYaw };
+  }
+  if (target.seatedSeatId === 'witness_stand') {
+    const judgeX = -2.85;
+    const judgeY = 0;
+    const judgeZ = -4.55;
+    const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+    return { judgeX, judgeY, judgeZ, judgeYaw };
+  }
+  const fwdX = Math.sin(target.yaw);
+  const fwdZ = Math.cos(target.yaw);
+  const judgeX = clampVal(target.x + fwdX * 1.4, COURTROOM_BOUNDS.minX + 0.6, COURTROOM_BOUNDS.maxX - 0.6);
+  const judgeZ = clampVal(target.z + fwdZ * 1.4, COURTROOM_BOUNDS.minZ + 0.6, COURTROOM_BOUNDS.maxZ - 0.6);
+  const judgeY = Math.abs(judgeX) <= 2.6 && judgeZ <= -6.4 ? COURTROOM_BOUNDS.daisY : 0;
+  const judgeYaw = Math.atan2(target.x - judgeX, target.z - judgeZ);
+  return { judgeX, judgeY, judgeZ, judgeYaw };
 }

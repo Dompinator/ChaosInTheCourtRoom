@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Backpack,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   FileText,
+  Gavel,
+  Hand,
   LogOut,
+  Orbit,
   Scale,
+  Send,
   Settings,
+  Shirt,
+  Smile,
+  UserPlus,
   Users,
 } from 'lucide-react';
+import { BribeModal } from './components/BribeModal';
 import { CourtDrawer, type DrawerTab } from './components/CourtDrawer';
 import { EmoteWheel } from './components/EmoteWheel';
 import { JudgeActionsWheel } from './components/JudgeActionsWheel';
 import { MainMenu } from './components/MainMenu';
+import { RoleChoiceModal } from './components/RoleChoiceModal';
 import { SkinMenu } from './components/SkinMenu';
 import { CourtroomAudio } from './game/audioEngine';
 import { CourtroomEngine } from './game/courtroomEngine';
@@ -73,6 +89,10 @@ export default function App() {
     }
   });
   const [furryToast, setFurryToast] = useState<string | null>(null);
+  const [bribeToast, setBribeToast] = useState<string | null>(null);
+  const [itemsMenuOpen, setItemsMenuOpen] = useState(false);
+  const [targetedPropLabel, setTargetedPropLabel] = useState<string | null>(null);
+  const [screenFlash, setScreenFlash] = useState(0);
   const snapshotRef = useRef<RoomSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
@@ -227,12 +247,25 @@ export default function App() {
           engine?.triggerDynamiteExplosion(msg.x, msg.y, msg.z);
           break;
         }
+        case 'effect:molotovFire': {
+          engine?.triggerMolotovFire(msg.fire, true);
+          break;
+        }
         case 'effect:confettiBlast': {
           engine?.triggerConfettiBlast(msg.x, msg.y, msg.z, msg.dirX, msg.dirY, msg.dirZ);
           break;
         }
         case 'effect:lieDetector': {
           engine?.triggerLieDetectorEffect(msg.phase);
+          break;
+        }
+        case 'effect:bribe': {
+          engine?.triggerBribeEffect(msg.x, msg.y, msg.z);
+          if (playerIdRef.current === msg.judgeId) {
+            const label = `+$${msg.amount.toLocaleString()} from ${msg.targetName}!`;
+            setBribeToast(label);
+            window.setTimeout(() => setBribeToast((prev) => (prev === label ? null : prev)), 3600);
+          }
           break;
         }
         case 'effect:magnet': {
@@ -244,11 +277,19 @@ export default function App() {
           break;
         }
         case 'effect:verdict': {
-          engine?.triggerVerdictEffect(msg.record.verdict, msg.defendantPos);
+          engine?.triggerVerdictEffect(msg.record.verdict, msg.defendantPos, Boolean(msg.paparazzi));
           setActiveVerdict(msg.record);
           window.setTimeout(() => {
             setActiveVerdict((curr) => (curr?.id === msg.record.id ? null : curr));
-          }, 4700);
+          }, msg.paparazzi ? 5200 : 4700);
+          break;
+        }
+        case 'effect:paparazziStart': {
+          engine?.triggerPaparazziStart(msg.event);
+          break;
+        }
+        case 'effect:paparazziExplode': {
+          engine?.triggerPaparazziExplode(msg.x, msg.y, msg.z);
           break;
         }
         case 'effect:witnessCalled': {
@@ -317,6 +358,8 @@ export default function App() {
       {
         send: (m) => net.send(m),
         onPromptChange: setPrompt,
+        onTargetPropChange: setTargetedPropLabel,
+        onScreenFlashChange: setScreenFlash,
         onRedButtonClick: () => {
           const snap = snapshotRef.current;
           const myId = playerIdRef.current;
@@ -431,6 +474,7 @@ export default function App() {
         setSkinMenuOpen(false);
         setVerdictPickerOpen(false);
         setJudgeActionsOpen(false);
+        setItemsMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onEsc);
@@ -553,6 +597,30 @@ export default function App() {
   const showSuerChooser = Boolean(
     snapshot && snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen
   );
+  const showRoleChooser = Boolean(
+    snapshot?.activeLawsuit &&
+      localPlayer?.needsRoleChoice &&
+      !drawerOpen &&
+      !midJoinRoleOpen &&
+      !verdictPickerOpen
+  );
+  const showBribeModal = Boolean(
+    snapshot?.bribe?.active &&
+      snapshot.bribe.amount === null &&
+      snapshot.bribe.targetId === localPlayerId &&
+      !drawerOpen
+  );
+  const pendingLocalRolePlayer =
+    isSoloMode && snapshot?.activeLawsuit && !localPlayer?.needsRoleChoice
+      ? ownedLocalPlayers.find((p) => p.id !== localPlayerId && p.needsRoleChoice) ?? null
+      : null;
+  const pendingLocalBribePlayer =
+    isSoloMode &&
+    snapshot?.bribe?.active &&
+    snapshot.bribe.amount === null &&
+    snapshot.bribe.targetId !== localPlayerId
+      ? ownedLocalPlayers.find((p) => p.id === snapshot.bribe?.targetId) ?? null
+      : null;
 
   // Mute all voices & mic automatically in Solo Mode so you never hear yourself
   useEffect(() => {
@@ -566,11 +634,14 @@ export default function App() {
   const anyOverlayOpen =
     drawerOpen ||
     showSuerChooser ||
+    showRoleChooser ||
+    showBribeModal ||
     verdictPickerOpen ||
     emoteWheelOpen ||
     skinMenuOpen ||
     midJoinRoleOpen ||
-    judgeActionsOpen;
+    judgeActionsOpen ||
+    itemsMenuOpen;
   useEffect(() => {
     engineRef.current?.setOverlayOpen(anyOverlayOpen);
     if (!anyOverlayOpen && document.activeElement instanceof HTMLElement) {
@@ -608,24 +679,30 @@ export default function App() {
     send({ type: 'player:skin', skin });
   };
 
-  // Lightweight cooldown clock only while Dynamite is on cooldown
+  // Lightweight cooldown clock only while Dynamite or Molotov is on cooldown
   const dynamiteCooldownUntil = localPlayer?.dynamiteCooldownUntil ?? 0;
+  const molotovCooldownUntil = localPlayer?.molotovCooldownUntil ?? 0;
+  const maxCooldownUntil = Math.max(dynamiteCooldownUntil, molotovCooldownUntil);
   useEffect(() => {
-    if (dynamiteCooldownUntil <= Date.now()) return;
+    if (maxCooldownUntil <= Date.now()) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      if (current >= dynamiteCooldownUntil) {
+      if (current >= maxCooldownUntil) {
         window.clearInterval(id);
       }
     }, 500);
     return () => window.clearInterval(id);
-  }, [dynamiteCooldownUntil]);
+  }, [maxCooldownUntil]);
 
   const dynamiteRemainingSec = Math.max(0, Math.ceil((dynamiteCooldownUntil - nowMs) / 1000));
   const dynamiteCooldownLabel = `${Math.floor(dynamiteRemainingSec / 60)}:${String(
     dynamiteRemainingSec % 60
+  ).padStart(2, '0')}`;
+  const molotovRemainingSec = Math.max(0, Math.ceil((molotovCooldownUntil - nowMs) / 1000));
+  const molotovCooldownLabel = `${Math.floor(molotovRemainingSec / 60)}:${String(
+    molotovRemainingSec % 60
   ).padStart(2, '0')}`;
 
   const handleSuerSubmit = (e: React.FormEvent) => {
@@ -642,7 +719,15 @@ export default function App() {
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#140f0c]">
       {/* Dedicated isolated WebGL canvas mount */}
-      <div ref={mountRef} className="w-full h-full" />
+      <div ref={mountRef} className="w-full h-full touch-none" />
+
+      {/* Camera flash burst overlay during 1-in-10 Paparazzi invasion */}
+      {screenFlash > 0.01 && (
+        <div
+          className="fixed inset-0 z-10 pointer-events-none bg-white"
+          style={{ opacity: Math.min(0.65, screenFlash) }}
+        />
+      )}
 
       {webglLost && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#140f0c] text-[#f5efe4] p-6 text-center">
@@ -668,27 +753,27 @@ export default function App() {
         <>
           {/* Minimal Top-Left Room & Active Case Strip */}
           <div
-            className="fixed top-3.5 left-4 z-20 flex items-center gap-3 rounded-lg border border-[#e6d6bc]/15 px-3.5 py-2 text-xs"
+            className="fixed top-2.5 sm:top-3.5 left-2.5 sm:left-4 z-20 flex items-center gap-2 sm:gap-3 rounded-lg border border-[#e6d6bc]/15 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-[11px] sm:text-xs max-w-[52vw] sm:max-w-none overflow-hidden"
             style={{ backgroundColor: 'rgba(20, 15, 12, 0.86)' }}
           >
             <button
               type="button"
               onClick={copyCode}
-              className="inline-flex items-center gap-1.5 font-mono-tabular font-semibold text-[#d4a24c] hover:text-[#e6be73] cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 font-mono-tabular font-semibold text-[#d4a24c] hover:text-[#e6be73] cursor-pointer whitespace-nowrap shrink-0"
               title="Copy room code"
             >
               <span>{snapshot.roomCode}</span>
               <Copy className="w-3 h-3" />
-              {copiedCode && <span className="font-sans text-[11px] text-[#7ec495]">Copied</span>}
+              {copiedCode && <span className="font-sans text-[10px] text-[#7ec495]">Copied</span>}
             </button>
-            <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-            <span className="text-[#e6dccb] font-mono-tabular whitespace-nowrap">
+            <span className="text-[#6b5f52] hidden sm:inline" aria-hidden="true">·</span>
+            <span className="text-[#e6dccb] font-mono-tabular whitespace-nowrap hidden sm:inline">
               {snapshot.players.length} in court
             </span>
             {localPlayer && (
               <>
                 <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-                <span className="text-[#cbbca6] whitespace-nowrap">
+                <span className="text-[#cbbca6] whitespace-nowrap truncate">
                   {isSoloMode ? `${localPlayer.name} · ` : ''}
                   {ROLE_LABELS[localPlayer.role]}
                   {!localPlayer.seatedSeatId ? ' (Standing)' : ''}
@@ -697,16 +782,16 @@ export default function App() {
             )}
             {isSoloMode && (
               <>
-                <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1 text-[#7ec495] font-medium whitespace-nowrap">
-                  Solo {activeLocalIdx + 1}/{ownedLocalPlayers.length} (Voices Off)
+                <span className="text-[#6b5f52] hidden md:inline" aria-hidden="true">·</span>
+                <span className="hidden md:inline-flex items-center gap-1 text-[#7ec495] font-medium whitespace-nowrap">
+                  Voices Off
                 </span>
               </>
             )}
             {snapshot.activeLawsuit && (
               <>
-                <span className="hidden md:inline text-[#6b5f52]" aria-hidden="true">·</span>
-                <span className="hidden md:inline text-[#f5efe4] max-w-[260px] truncate">
+                <span className="hidden lg:inline text-[#6b5f52]" aria-hidden="true">·</span>
+                <span className="hidden lg:inline text-[#f5efe4] max-w-[260px] truncate">
                   {snapshot.activeLawsuit.plaintiffName} vs {snapshot.activeLawsuit.defendantName}: “
                   {snapshot.activeLawsuit.accusation}”
                 </span>
@@ -714,72 +799,134 @@ export default function App() {
             )}
           </div>
 
-          {/* Minimal Top-Right Utility Triggers */}
-          <div
-            className="fixed top-3.5 right-4 z-20 flex items-center gap-1 rounded-lg border border-[#e6d6bc]/15 p-1"
-            style={{ backgroundColor: 'rgba(20, 15, 12, 0.86)' }}
-          >
-            <button
-              type="button"
-              onClick={() => openTab('lawsuit')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                drawerOpen && drawerTab === 'lawsuit'
-                  ? 'bg-[#d4a24c] text-[#17110c]'
-                  : 'text-[#e6dccb] hover:bg-white/8'
-              }`}
+          {/* Top-Right Utility Triggers + Local / Switch Player Buttons */}
+          <div className="fixed top-2.5 sm:top-3.5 right-2.5 sm:right-4 z-20 flex flex-col items-end gap-1.5">
+            <div
+              className="flex items-center gap-0.5 sm:gap-1 rounded-lg border border-[#e6d6bc]/15 p-1"
+              style={{ backgroundColor: 'rgba(20, 15, 12, 0.86)' }}
             >
-              <Scale className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Docket</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openTab('evidence')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                drawerOpen && drawerTab === 'evidence'
-                  ? 'bg-[#d4a24c] text-[#17110c]'
-                  : 'text-[#e6dccb] hover:bg-white/8'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Evidence</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openTab('players')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                drawerOpen && drawerTab === 'players'
-                  ? 'bg-[#d4a24c] text-[#17110c]'
-                  : 'text-[#e6dccb] hover:bg-white/8'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Players</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openTab('settings')}
-              className={`p-1.5 rounded-md cursor-pointer ${
-                drawerOpen && drawerTab === 'settings'
-                  ? 'bg-[#d4a24c] text-[#17110c]'
-                  : 'text-[#cbbca6] hover:bg-white/8 hover:text-[#f5efe4]'
-              }`}
-              title="Settings"
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleLeaveRoom}
-              className="p-1.5 rounded-md text-[#cbbca6] hover:bg-[#7f2828]/60 hover:text-white cursor-pointer"
-              title="Leave courtroom"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() => openTab('lawsuit')}
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
+                  drawerOpen && drawerTab === 'lawsuit'
+                    ? 'bg-[#d4a24c] text-[#17110c]'
+                    : 'text-[#e6dccb] hover:bg-white/8'
+                }`}
+                title="Docket"
+              >
+                <Scale className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Docket</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openTab('evidence')}
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
+                  drawerOpen && drawerTab === 'evidence'
+                    ? 'bg-[#d4a24c] text-[#17110c]'
+                    : 'text-[#e6dccb] hover:bg-white/8'
+                }`}
+                title="Evidence"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Evidence</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openTab('players')}
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
+                  drawerOpen && drawerTab === 'players'
+                    ? 'bg-[#d4a24c] text-[#17110c]'
+                    : 'text-[#e6dccb] hover:bg-white/8'
+                }`}
+                title="Players"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Players</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openTab('settings')}
+                className={`p-1.5 rounded-md cursor-pointer ${
+                  drawerOpen && drawerTab === 'settings'
+                    ? 'bg-[#d4a24c] text-[#17110c]'
+                    : 'text-[#cbbca6] hover:bg-white/8 hover:text-[#f5efe4]'
+                }`}
+                title="Settings"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleLeaveRoom}
+                className="p-1.5 rounded-md text-[#cbbca6] hover:bg-[#7f2828]/60 hover:text-white cursor-pointer"
+                title="Leave courtroom"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Solo Local (+1) and Switch (< / >) buttons directly in the top-right corner */}
+            {isAlone && (
+              <div
+                className="flex items-center gap-1 rounded-lg border border-[#7ec495]/30 p-1"
+                style={{ backgroundColor: 'rgba(18, 28, 21, 0.88)' }}
+              >
+                {isSoloMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const currIdx = ownedLocalPlayers.findIndex((p) => p.id === localPlayerId);
+                        const next =
+                          ownedLocalPlayers[
+                            (currIdx - 1 + ownedLocalPlayers.length) % ownedLocalPlayers.length
+                          ];
+                        if (next) send({ type: 'local:switch', targetId: next.id });
+                      }}
+                      className="p-1.5 rounded-md bg-white/8 hover:bg-white/15 active:scale-95 text-[#e6dccb] cursor-pointer"
+                      title="Previous local player (<)"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-1.5 text-[11px] font-mono-tabular text-[#7ec495] font-semibold whitespace-nowrap">
+                      {activeLocalIdx + 1}/{ownedLocalPlayers.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const currIdx = ownedLocalPlayers.findIndex((p) => p.id === localPlayerId);
+                        const next = ownedLocalPlayers[(currIdx + 1) % ownedLocalPlayers.length];
+                        if (next) send({ type: 'local:switch', targetId: next.id });
+                      }}
+                      className="p-1.5 rounded-md bg-white/8 hover:bg-white/15 active:scale-95 text-[#e6dccb] cursor-pointer"
+                      title="Next local player (>)"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={snapshot.players.length >= 8}
+                  onClick={() => {
+                    voiceRef.current?.setSoloMuted(true);
+                    setMicError(null);
+                    send({ type: 'local:add' });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md bg-[#244731] hover:bg-[#2f5c40] disabled:opacity-40 active:scale-95 text-[11px] font-semibold text-[#e8f8ed] cursor-pointer whitespace-nowrap"
+                  title="Add local player (L)"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Local</span>
+                </button>
+              </div>
+            )}
           </div>
 
-          {/* Subtle recent event line bottom-left (max 3 quiet lines, non-intrusive) */}
-          {!drawerOpen && snapshot.feed.length > 0 && (
-            <div className="fixed bottom-24 left-4 z-10 max-w-[300px] pointer-events-none space-y-1">
+          {/* Subtle recent event line bottom-left (max 3 quiet lines, clear of mobile buttons) */}
+          {!drawerOpen && snapshot.feed.length > 0 && !itemsMenuOpen && (
+            <div className="fixed bottom-20 sm:bottom-20 left-3 sm:left-4 z-10 max-w-[60vw] sm:max-w-[300px] pointer-events-none space-y-1">
               {snapshot.feed.slice(0, 3).map((item, idx) => (
                 <div
                   key={item.id}
@@ -846,6 +993,29 @@ export default function App() {
               Waiting for <span className="text-[#d4a24c] font-semibold">{suerName}</span> to choose
               the lawsuit
               {isSoloMode && suerOwnedLocally ? ' · Press < or > to switch to them' : '…'}
+            </div>
+          )}
+
+          {/* Solo Mode reminder when another local puppet still needs to pick Witness or Lawyer */}
+          {pendingLocalRolePlayer && (
+            <div
+              className="fixed top-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-sky-400/40 px-4 py-1.5 text-xs text-[#f5efe4] whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(20, 15, 12, 0.90)' }}
+            >
+              Pick Witness or Lawyer for{' '}
+              <span className="text-sky-300 font-semibold">{pendingLocalRolePlayer.name}</span> ·
+              Press &lt; or &gt; to switch
+            </div>
+          )}
+
+          {/* Solo Mode reminder when another local puppet is being asked for a Bribe */}
+          {pendingLocalBribePlayer && !pendingLocalRolePlayer && (
+            <div
+              className="fixed top-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-emerald-400/45 px-4 py-1.5 text-xs text-[#f5efe4] whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(14, 24, 18, 0.92)' }}
+            >
+              💰 <span className="text-emerald-300 font-semibold">{pendingLocalBribePlayer.name}</span>{' '}
+              is being bribed · Press &lt; or &gt; to switch
             </div>
           )}
 
@@ -922,117 +1092,233 @@ export default function App() {
           {/* Contextual Interaction Prompt (only when hovering physical objects or holding an item) */}
           {prompt && (
             <div
-              className="fixed bottom-6 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-[#d4a24c]/35 px-4 py-1.5 text-xs font-medium text-[#f5efe4] pointer-events-none whitespace-nowrap"
+              className="fixed bottom-24 sm:bottom-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-[#d4a24c]/35 px-3 sm:px-4 py-1.5 text-[11px] sm:text-xs font-medium text-[#f5efe4] pointer-events-none max-w-[92vw] truncate"
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
             >
               {prompt}
             </div>
           )}
 
-          {/* Quiet bottom-right keybind & Dynamite cooldown indicator (no action bar) */}
+          {/* BOTTOM-LEFT: Items List Button + optional touch D-pad when acquitted (canWalk) */}
           {!drawerOpen && (
-            <div
-              className="fixed bottom-3.5 right-4 z-10 flex items-center gap-2.5 rounded-lg border border-[#e6d6bc]/15 px-2.5 py-1.5 text-[11px] text-[#cbbca6] pointer-events-none select-none"
-              style={{ backgroundColor: 'rgba(20, 15, 12, 0.78)' }}
-            >
+            <div className="fixed bottom-3 left-3 sm:bottom-3.5 sm:left-4 z-20 flex flex-col items-start gap-2 select-none">
               {localPlayer?.canWalk && (
+                <div
+                  className="grid grid-cols-3 gap-1 p-1.5 rounded-xl border border-[#7ec495]/40 touch-none"
+                  style={{ backgroundColor: 'rgba(18, 28, 21, 0.86)' }}
+                >
+                  <div />
+                  <button
+                    type="button"
+                    onPointerDown={() => engineRef.current?.setTouchMove(1, 0)}
+                    onPointerUp={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerLeave={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerCancel={() => engineRef.current?.setTouchMove(0, 0)}
+                    className="w-9 h-9 rounded-lg bg-white/10 active:bg-[#7ec495]/40 flex items-center justify-center text-[#f5efe4] cursor-pointer"
+                    aria-label="Move forward"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                  <div />
+                  <button
+                    type="button"
+                    onPointerDown={() => engineRef.current?.setTouchMove(0, -1)}
+                    onPointerUp={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerLeave={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerCancel={() => engineRef.current?.setTouchMove(0, 0)}
+                    className="w-9 h-9 rounded-lg bg-white/10 active:bg-[#7ec495]/40 flex items-center justify-center text-[#f5efe4] cursor-pointer"
+                    aria-label="Move left"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={() => engineRef.current?.setTouchMove(-1, 0)}
+                    onPointerUp={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerLeave={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerCancel={() => engineRef.current?.setTouchMove(0, 0)}
+                    className="w-9 h-9 rounded-lg bg-white/10 active:bg-[#7ec495]/40 flex items-center justify-center text-[#f5efe4] cursor-pointer"
+                    aria-label="Move backward"
+                  >
+                    <ArrowDown className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={() => engineRef.current?.setTouchMove(0, 1)}
+                    onPointerUp={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerLeave={() => engineRef.current?.setTouchMove(0, 0)}
+                    onPointerCancel={() => engineRef.current?.setTouchMove(0, 0)}
+                    className="w-9 h-9 rounded-lg bg-white/10 active:bg-[#7ec495]/40 flex items-center justify-center text-[#f5efe4] cursor-pointer"
+                    aria-label="Move right"
+                  >
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {itemsMenuOpen && (
+                <div
+                  className="w-44 rounded-xl border border-[#d4a24c]/45 p-1.5 shadow-2xl space-y-1"
+                  style={{ backgroundColor: 'rgba(20, 15, 12, 0.96)' }}
+                >
+                  {(
+                    [
+                      { kind: 'tomato', label: 'Tomato', icon: '🍅', note: 'Splat!' },
+                      {
+                        kind: 'dynamite',
+                        label: dynamiteRemainingSec > 0 ? `TNT (${dynamiteCooldownLabel})` : 'Dynamite',
+                        icon: '🧨',
+                        note: dynamiteRemainingSec > 0 ? 'Cooling down' : 'Big boom',
+                      },
+                      {
+                        kind: 'molotov',
+                        label: molotovRemainingSec > 0 ? `Molotov (${molotovCooldownLabel})` : 'Molotov',
+                        icon: '🔥',
+                        note: molotovRemainingSec > 0 ? 'Cooling down' : 'Fire!',
+                      },
+                      { kind: 'confetti_cannon', label: 'Confetti', icon: '🎉', note: 'Blast!' },
+                      { kind: 'megaphone', label: 'Megaphone', icon: '📣', note: 'Loud voice' },
+                    ] as const
+                  ).map((it) => (
+                    <button
+                      key={it.kind}
+                      type="button"
+                      disabled={
+                        (it.kind === 'dynamite' && dynamiteRemainingSec > 0) ||
+                        (it.kind === 'molotov' && molotovRemainingSec > 0)
+                      }
+                      onClick={() => {
+                        engineRef.current?.equipItem(it.kind);
+                        setItemsMenuOpen(false);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-xs font-semibold text-[#f5efe4] hover:bg-white/10 active:bg-[#d4a24c]/25 disabled:opacity-45 cursor-pointer"
+                    >
+                      <span className="text-base leading-none">{it.icon}</span>
+                      <span className="flex-1 truncate">{it.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setItemsMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-bold shadow-lg cursor-pointer active:scale-95 transition-colors ${
+                  itemsMenuOpen
+                    ? 'bg-[#d4a24c] text-[#17110c] border-[#f0cb7e]'
+                    : 'text-[#f5efe4] border-[#e6d6bc]/25 hover:border-[#d4a24c]/60'
+                }`}
+                style={itemsMenuOpen ? undefined : { backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
+                title="Items"
+              >
+                <Backpack className="w-4 h-4" />
+                <span>Items</span>
+              </button>
+            </div>
+          )}
+
+          {/* BOTTOM-RIGHT: Tappable buttons for all actions (mobile & desktop friendly) */}
+          {!drawerOpen && (
+            <div className="fixed bottom-3 right-3 sm:bottom-3.5 sm:right-4 z-20 flex flex-wrap justify-end items-center gap-1.5 max-w-[66vw] sm:max-w-none select-none">
+              {!localPlayer?.heldPropId && targetedPropLabel && (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.triggerInteract()}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-emerald-400/60 text-[11px] font-bold text-emerald-100 active:scale-95 cursor-pointer shadow-lg"
+                  style={{ backgroundColor: 'rgba(18, 48, 32, 0.94)' }}
+                  title={`Pick up ${targetedPropLabel} (E)`}
+                >
+                  <Hand className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>Pick Up</span>
+                </button>
+              )}
+
+              {localPlayer?.heldPropId && (
                 <>
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#7ec495] font-semibold">
-                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                      WASD
-                    </kbd>
-                    <span>Free!</span>
-                  </span>
-                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.triggerInteract()}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-[#d4a24c]/45 text-[11px] font-bold text-[#f5efe4] active:scale-95 cursor-pointer shadow-lg"
+                    style={{ backgroundColor: 'rgba(42, 30, 18, 0.92)' }}
+                    title="Use / Drop (E)"
+                  >
+                    <Hand className="w-3.5 h-3.5 text-[#d4a24c]" />
+                    <span>Use</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.triggerThrow()}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-[#e07b6d]/50 text-[11px] font-bold text-[#ffd8d1] active:scale-95 cursor-pointer shadow-lg"
+                    style={{ backgroundColor: 'rgba(58, 20, 18, 0.92)' }}
+                    title="Throw (F)"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Throw</span>
+                  </button>
                 </>
               )}
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  1
-                </kbd>
-                <span>Tomato</span>
-              </span>
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  2
-                </kbd>
-                <span className={dynamiteRemainingSec > 0 ? 'text-[#e0936d] font-mono-tabular' : ''}>
-                  {dynamiteRemainingSec > 0 ? `TNT ${dynamiteCooldownLabel}` : 'Dynamite'}
-                </span>
-              </span>
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  3
-                </kbd>
-                <span>Confetti</span>
-              </span>
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  4
-                </kbd>
-                <span>Megaphone</span>
-              </span>
+
               {localPlayer?.role === 'judge' && (
-                <>
-                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-sky-300 font-semibold">
-                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-sky-400/20 text-sky-200 text-[10px]">
-                      Q
-                    </kbd>
-                    <span>Actions</span>
-                  </span>
-                </>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmoteWheelOpen(false);
+                    setSkinMenuOpen(false);
+                    setItemsMenuOpen(false);
+                    setJudgeTargetPlayerId(null);
+                    setJudgeActionsOpen((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-sky-400/60 text-[11px] font-bold text-sky-200 active:scale-95 cursor-pointer shadow-lg"
+                  style={{ backgroundColor: 'rgba(13, 34, 54, 0.92)' }}
+                  title="Judge Actions (Q)"
+                >
+                  <Gavel className="w-3.5 h-3.5" />
+                  <span>Actions</span>
+                </button>
               )}
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  B
-                </kbd>
-                <span>Emote</span>
-              </span>
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  Z
-                </kbd>
-                <span>Skin</span>
-              </span>
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                  X
-                </kbd>
-                <span>Orbit</span>
-              </span>
-              {isAlone && (
-                <>
-                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#9cc9ab]">
-                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                      L
-                    </kbd>
-                    <span>+1 Local</span>
-                  </span>
-                </>
-              )}
-              {isSoloMode && (
-                <>
-                  <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-[#9cc9ab]">
-                    <kbd className="font-mono-tabular px-1 py-0.5 rounded bg-white/10 text-[#f5efe4] text-[10px]">
-                      &lt; &gt;
-                    </kbd>
-                    <span>Switch</span>
-                  </span>
-                </>
-              )}
-              <span className="text-[#6b5f52]" aria-hidden="true">·</span>
-              <span className="whitespace-nowrap text-[#a89a88]">
-                {pointerLocked ? 'MMB unlock' : 'Click lock'}
-              </span>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSkinMenuOpen(false);
+                  setJudgeActionsOpen(false);
+                  setItemsMenuOpen(false);
+                  setEmoteWheelOpen((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-[#e6d6bc]/20 text-[11px] font-semibold text-[#e6dccb] hover:bg-white/10 active:scale-95 cursor-pointer shadow-lg"
+                style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
+                title="Emote (B)"
+              >
+                <Smile className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Emote</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEmoteWheelOpen(false);
+                  setJudgeActionsOpen(false);
+                  setItemsMenuOpen(false);
+                  setSkinMenuOpen((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-[#e6d6bc]/20 text-[11px] font-semibold text-[#e6dccb] hover:bg-white/10 active:scale-95 cursor-pointer shadow-lg"
+                style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
+                title="Skin (Z)"
+              >
+                <Shirt className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Skin</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleOrbitCam()}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-[#e6d6bc]/20 text-[11px] font-semibold text-[#e6dccb] hover:bg-white/10 active:scale-95 cursor-pointer shadow-lg"
+                style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
+                title="Orbit Camera (X)"
+              >
+                <Orbit className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Orbit</span>
+              </button>
             </div>
           )}
 
@@ -1187,6 +1473,48 @@ export default function App() {
             </div>
           )}
 
+          {/* Post-lawsuit role picker: Witness vs Lawyer (choose who to defend) */}
+          {snapshot.activeLawsuit && (
+            <RoleChoiceModal
+              open={showRoleChooser}
+              plaintiffName={snapshot.activeLawsuit.plaintiffName}
+              defendantName={snapshot.activeLawsuit.defendantName}
+              accusation={snapshot.activeLawsuit.accusation}
+              onChoose={(role) => {
+                send({ type: 'role:choose', role });
+              }}
+            />
+          )}
+
+          {/* Target's Bribe Modal — unlocks mouse, picks amount, auto re-locks mouse on submit */}
+          {snapshot.bribe && (
+            <BribeModal
+              open={showBribeModal}
+              judgeName={snapshot.bribe.judgeName}
+              onBribe={(amount) => {
+                audioRef.current?.unlock();
+                send({ type: 'bribe:submit', amount });
+                engineRef.current?.setOverlayOpen(false);
+                engineRef.current?.lockPointer();
+              }}
+              onClose={() => {
+                send({ type: 'bribe:cancel' });
+                engineRef.current?.setOverlayOpen(false);
+                engineRef.current?.lockPointer();
+              }}
+            />
+          )}
+
+          {/* Judge-only brief Bribe received toast */}
+          {bribeToast && (
+            <div
+              className="fixed top-28 left-1/2 -translate-x-1/2 z-50 rounded-lg border border-emerald-400/60 px-4 py-2 text-xs font-bold text-emerald-100 shadow-xl"
+              style={{ backgroundColor: 'rgba(12, 36, 22, 0.95)' }}
+            >
+              💰 {bribeToast}
+            </div>
+          )}
+
           {/* Secret Furry Unlock Toast */}
           {furryToast && (
             <div
@@ -1222,8 +1550,12 @@ export default function App() {
             plaintiffId={snapshot.activeLawsuit?.plaintiffId ?? null}
             defendantId={snapshot.activeLawsuit?.defendantId ?? null}
             lieDetectorActive={Boolean(snapshot.lieDetector?.active)}
+            bribeActive={Boolean(snapshot.bribe?.active)}
             onStartLieDetector={(targetId) => {
               send({ type: 'lieDetector:start', targetId });
+            }}
+            onStartBribe={(targetId) => {
+              send({ type: 'bribe:start', targetId });
             }}
             onToggleMagnet={(targetId) => {
               send({ type: 'judge:toggleMagnet', targetId });

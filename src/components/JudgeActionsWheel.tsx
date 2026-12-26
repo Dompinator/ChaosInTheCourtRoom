@@ -9,7 +9,9 @@ interface JudgeActionsWheelProps {
   plaintiffId: string | null;
   defendantId: string | null;
   lieDetectorActive: boolean;
+  bribeActive: boolean;
   onStartLieDetector: (targetId: string) => void;
+  onStartBribe: (targetId: string) => void;
   onToggleMagnet: (targetId: string) => void;
   onReturnBench: () => void;
   onClose: () => void;
@@ -26,12 +28,14 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   plaintiffId,
   defendantId,
   lieDetectorActive,
+  bribeActive,
   onStartLieDetector,
+  onStartBribe,
   onToggleMagnet,
   onReturnBench,
   onClose,
 }) => {
-  const [step, setStep] = useState<'actions' | 'pick_lie' | 'pick_magnet'>('actions');
+  const [step, setStep] = useState<'actions' | 'pick_lie' | 'pick_bribe' | 'pick_magnet'>('actions');
 
   useEffect(() => {
     if (open) {
@@ -80,8 +84,8 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
       }}
     >
       {clickedPlayer ? (
-        /* Free-mouse clicked player wheel: Lie Detector + Ceiling Magnet toggle */
-        <div className="relative w-[340px] h-[340px] select-none flex items-center justify-center">
+        /* Free-mouse clicked player wheel: Lie Detector + Bribe + Ceiling Magnet */
+        <div className="relative w-[370px] h-[350px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -110,20 +114,36 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             </span>
           </button>
 
-          {/* Top: Lie Detector Test */}
+          {/* Top Left: Lie Detector Test */}
           <button
             type="button"
             onClick={() => {
               onStartLieDetector(clickedPlayer.id);
               onClose();
             }}
-            className="absolute top-3 left-1/2 -translate-x-1/2 w-[142px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-6 left-4 w-[144px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
             <span className="text-2xl leading-none">📈</span>
             <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
-              Lie Detector Test
+              Lie Detector
             </span>
             <span className="text-[10px] text-sky-200/80">TP &amp; Test</span>
+          </button>
+
+          {/* Top Right: Bribe (next to Lie Detector) */}
+          <button
+            type="button"
+            onClick={() => {
+              onStartBribe(clickedPlayer.id);
+              onClose();
+            }}
+            className="absolute top-6 right-4 w-[144px] h-[90px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-2xl leading-none">💰</span>
+            <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
+              Bribe
+            </span>
+            <span className="text-[10px] text-emerald-200/80">Walk &amp; Collect</span>
           </button>
 
           {/* Bottom: Ceiling Magnet (Lawyers & Witnesses only) */}
@@ -134,7 +154,7 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                 onToggleMagnet(clickedPlayer.id);
                 onClose();
               }}
-              className={`absolute bottom-3 left-1/2 -translate-x-1/2 w-[156px] h-[90px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+              className={`absolute bottom-4 left-1/2 -translate-x-1/2 w-[160px] h-[88px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
                 clickedPlayer.magnetSuspended
                   ? 'border-emerald-400 bg-[#0d3324] hover:bg-[#144b35]'
                   : 'border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757]'
@@ -149,14 +169,14 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
               </span>
             </button>
           ) : (
-            <div className="absolute bottom-5 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-xl border border-white/15 bg-black/60 text-[10px] text-amber-100/65 whitespace-nowrap">
+            <div className="absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-xl border border-white/15 bg-black/60 text-[10px] text-amber-100/65 whitespace-nowrap">
               🧲 Magnet: Lawyers &amp; Witnesses only
             </div>
           )}
         </div>
       ) : step === 'actions' ? (
         /* Q Actions Wheel for Judge */
-        <div className="relative w-[360px] h-[360px] select-none flex items-center justify-center">
+        <div className="relative w-[370px] h-[360px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -181,12 +201,12 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             <span className="mt-1 text-[10px] text-amber-100/55">ESC / Q</span>
           </button>
 
-          {/* Action 1: Lie Detector */}
+          {/* Top Left: Lie Detector */}
           <button
             type="button"
             disabled={nonJudgePlayers.length === 0}
             onClick={() => setStep('pick_lie')}
-            className="absolute top-5 left-4 w-[144px] h-[94px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-6 left-4 w-[144px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
             <span className="text-2xl leading-none">📈</span>
             <span className="text-xs font-extrabold tracking-wide text-white">
@@ -195,13 +215,27 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             <span className="text-[10px] text-sky-200/80">Choose suspect</span>
           </button>
 
-          {/* Action 2: Ceiling Magnet */}
+          {/* Top Right: Bribe (next to Lie Detector) */}
+          <button
+            type="button"
+            disabled={nonJudgePlayers.length === 0}
+            onClick={() => setStep('pick_bribe')}
+            className="absolute top-6 right-4 w-[144px] h-[90px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-2xl leading-none">💰</span>
+            <span className="text-xs font-extrabold tracking-wide text-white">
+              BRIBE
+            </span>
+            <span className="text-[10px] text-emerald-200/80">Walk &amp; collect</span>
+          </button>
+
+          {/* Bottom: Ceiling Magnet */}
           <button
             type="button"
             onClick={() => setStep('pick_magnet')}
-            className="absolute top-5 right-4 w-[144px] h-[94px] rounded-2xl border-2 border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute bottom-5 left-1/2 -translate-x-1/2 w-[166px] h-[82px] rounded-2xl border-2 border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-2xl leading-none">🧲</span>
+            <span className="text-xl leading-none">🧲</span>
             <span className="text-xs font-extrabold tracking-wide text-white">
               CEILING MAGNET
             </span>
@@ -210,35 +244,46 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             </span>
           </button>
 
-          {lieDetectorActive && (
+          {(lieDetectorActive || bribeActive) && (
             <button
               type="button"
               onClick={() => {
                 onReturnBench();
                 onClose();
               }}
-              className="absolute bottom-6 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl border border-amber-400/60 bg-[#2a1f16] hover:bg-[#3a2b1f] text-xs font-bold text-amber-100 shadow-lg cursor-pointer transition-transform hover:scale-105"
+              className="absolute -bottom-12 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl border border-amber-400/60 bg-[#2a1f16] hover:bg-[#3a2b1f] text-xs font-bold text-amber-100 shadow-lg cursor-pointer whitespace-nowrap transition-transform hover:scale-105"
             >
               Return to Judge Bench
             </button>
           )}
         </div>
-      ) : step === 'pick_lie' ? (
-        /* Step 2A: Lie Detector Player Picker */
+      ) : step === 'pick_lie' || step === 'pick_bribe' ? (
+        /* Step 2A / 2C: Lie Detector or Bribe Player Picker */
         <div
-          className="w-full max-w-md rounded-2xl border-2 border-sky-400/55 p-6 text-center shadow-2xl space-y-4 select-none"
-          style={{ backgroundColor: 'rgba(18, 22, 28, 0.97)' }}
+          className={`w-full max-w-md rounded-2xl border-2 p-6 text-center shadow-2xl space-y-4 select-none ${
+            step === 'pick_bribe' ? 'border-emerald-400/55' : 'border-sky-400/55'
+          }`}
+          style={{
+            backgroundColor:
+              step === 'pick_bribe' ? 'rgba(14, 26, 20, 0.97)' : 'rgba(18, 22, 28, 0.97)',
+          }}
         >
           <div className="flex items-center justify-between">
             <button
               type="button"
               onClick={() => setStep('actions')}
-              className="text-xs text-sky-300 hover:text-white cursor-pointer"
+              className={`text-xs hover:text-white cursor-pointer ${
+                step === 'pick_bribe' ? 'text-emerald-300' : 'text-sky-300'
+              }`}
             >
               ← Back
             </button>
-            <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-sky-300">
-              Lie Detector Target
+            <span
+              className={`text-[11px] font-bold uppercase tracking-[0.18em] ${
+                step === 'pick_bribe' ? 'text-emerald-300' : 'text-sky-300'
+              }`}
+            >
+              {step === 'pick_bribe' ? 'Bribe Target' : 'Lie Detector Target'}
             </span>
             <button
               type="button"
@@ -250,7 +295,7 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
           </div>
 
           <div className="font-display text-2xl font-bold text-white">
-            Who Takes the Lie Detector?
+            {step === 'pick_bribe' ? '💰 Walk Up & Bribe Who?' : 'Who Takes the Lie Detector?'}
           </div>
 
           {nonJudgePlayers.length === 0 ? (
@@ -263,13 +308,22 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                     key={p.id}
                     type="button"
                     onClick={() => {
-                      onStartLieDetector(p.id);
+                      if (step === 'pick_bribe') onStartBribe(p.id);
+                      else onStartLieDetector(p.id);
                       onClose();
                     }}
-                    className="rounded-xl bg-[#0e2a45] hover:bg-[#163f66] border-2 border-sky-400 text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95"
+                    className={`rounded-xl border-2 text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95 ${
+                      step === 'pick_bribe'
+                        ? 'bg-[#103824] hover:bg-[#175034] border-emerald-400'
+                        : 'bg-[#0e2a45] hover:bg-[#163f66] border-sky-400'
+                    }`}
                   >
                     <div className="truncate">{p.name}</div>
-                    <div className="text-[10px] font-normal text-sky-200/80 mt-1">
+                    <div
+                      className={`text-[10px] font-normal mt-1 ${
+                        step === 'pick_bribe' ? 'text-emerald-200/80' : 'text-sky-200/80'
+                      }`}
+                    >
                       {ROLE_LABELS[p.role]}
                     </div>
                   </button>
@@ -287,10 +341,13 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                         key={p.id}
                         type="button"
                         onClick={() => {
-                          onStartLieDetector(p.id);
+                          if (step === 'pick_bribe') onStartBribe(p.id);
+                          else onStartLieDetector(p.id);
                           onClose();
                         }}
-                        className="rounded-lg bg-white/8 hover:bg-sky-500/25 border border-white/20 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                        className={`rounded-lg bg-white/8 border border-white/20 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer ${
+                          step === 'pick_bribe' ? 'hover:bg-emerald-500/25' : 'hover:bg-sky-500/25'
+                        }`}
                       >
                         {p.name}
                       </button>

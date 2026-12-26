@@ -109,6 +109,78 @@ export function buildPropMesh(
       break;
     }
 
+    case 'molotov': {
+      // Classic green glass Molotov cocktail bottle with fuel, label, cloth rag & lit flame
+      const glassMat = new THREE.MeshStandardMaterial({
+        color: 0x247d34,
+        transparent: true,
+        opacity: 0.78,
+        roughness: 0.14,
+        metalness: 0.12,
+      });
+      const fuelMat = new THREE.MeshStandardMaterial({
+        color: 0xd97b1e,
+        emissive: 0x6b2800,
+        emissiveIntensity: 0.28,
+        transparent: true,
+        opacity: 0.88,
+        roughness: 0.2,
+      });
+      const labelMat = new THREE.MeshStandardMaterial({
+        color: 0xe6dac0,
+        roughness: 0.92,
+      });
+      const ragMat = new THREE.MeshStandardMaterial({
+        color: 0xcbbca0,
+        roughness: 0.96,
+      });
+      const flameOuterMat = new THREE.MeshStandardMaterial({
+        color: 0xff5a00,
+        emissive: 0xff4500,
+        emissiveIntensity: 2.6,
+        transparent: true,
+        opacity: 0.92,
+        roughness: 0.2,
+      });
+      const flameCoreMat = new THREE.MeshStandardMaterial({
+        color: 0xfff08a,
+        emissive: 0xffc83b,
+        emissiveIntensity: 3.1,
+        roughness: 0.15,
+      });
+
+      // Rounded base & main green bottle cylinder
+      add(new THREE.CylinderGeometry(0.068, 0.072, 0.20, 16), glassMat, 0, -0.05, 0);
+      add(new THREE.CylinderGeometry(0.068, 0.062, 0.022, 16), glassMat, 0, -0.16, 0);
+      // Amber liquid fuel inside (~75% full)
+      add(new THREE.CylinderGeometry(0.059, 0.061, 0.155, 14), fuelMat, 0, -0.065, 0);
+      // Paper label wrap around belly
+      const lbl = add(new THREE.CylinderGeometry(0.0715, 0.0725, 0.072, 16), labelMat, 0, -0.06, 0);
+      lbl.castShadow = false;
+      // Tapered shoulder & long bottle neck
+      const shoulder = add(new THREE.SphereGeometry(0.068, 16, 12), glassMat, 0, 0.05, 0);
+      shoulder.scale.set(1, 0.85, 1);
+      add(new THREE.CylinderGeometry(0.024, 0.033, 0.115, 14), glassMat, 0, 0.132, 0);
+      // Thickened glass lip ring
+      const lip = add(new THREE.TorusGeometry(0.024, 0.006, 8, 14), glassMat, 0, 0.188, 0);
+      lip.rotation.x = Math.PI / 2;
+
+      // Cloth rag stuffed into neck and hanging over side
+      add(new THREE.CylinderGeometry(0.019, 0.017, 0.055, 10), ragMat, 0, 0.202, 0);
+      const tail1 = add(new THREE.BoxGeometry(0.026, 0.075, 0.012), ragMat, 0.022, 0.215, 0.004);
+      tail1.rotation.z = -0.58;
+      const tail2 = add(new THREE.BoxGeometry(0.024, 0.055, 0.010), ragMat, 0.044, 0.175, 0.012);
+      tail2.rotation.z = -0.18;
+      tail2.rotation.x = 0.25;
+
+      // Glowing flame sitting at top of wick
+      const flameOuter = add(new THREE.ConeGeometry(0.034, 0.105, 10), flameOuterMat, 0.026, 0.268, 0.006);
+      flameOuter.castShadow = false;
+      const flameCore = add(new THREE.ConeGeometry(0.018, 0.065, 8), flameCoreMat, 0.026, 0.255, 0.006);
+      flameCore.castShadow = false;
+      break;
+    }
+
     case 'briefcase': {
       const leather = new THREE.MeshStandardMaterial({ color: 0x3b2416, roughness: 0.48, metalness: 0.1 });
       const brass = new THREE.MeshStandardMaterial({ color: 0xd4a24c, metalness: 0.92, roughness: 0.24 });

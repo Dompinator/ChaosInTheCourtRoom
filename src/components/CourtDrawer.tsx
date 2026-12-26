@@ -648,7 +648,9 @@ export const CourtDrawer: React.FC<CourtDrawerProps> = ({
                       {p.id === localPlayerId ? ' (You)' : ''}
                     </div>
                     <div className="text-[11px] flex items-center gap-1.5 text-[#a99b88] font-mono-tabular">
-                      <span style={{ color: ROLE_COLORS[p.role] }}>{ROLE_LABELS[p.role]}</span>
+                      <span style={{ color: ROLE_COLORS[p.role] }}>
+                        {p.needsRoleChoice ? 'Choosing role…' : ROLE_LABELS[p.role]}
+                      </span>
                       <span>·</span>
                       <span>
                         {p.wins}W / {p.losses}L

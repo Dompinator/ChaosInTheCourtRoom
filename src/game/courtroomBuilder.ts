@@ -22,6 +22,8 @@ export interface CourtroomBuildResult {
   dustMotes: THREE.Points;
   dustBasePositions: Float32Array;
   wallPictureSlots: WallPictureSlot[];
+  doorLeftPivot: THREE.Group;
+  doorRightPivot: THREE.Group;
   disposables: Array<{ dispose: () => void }>;
 }
 
@@ -481,15 +483,36 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     group.add(banner);
   });
 
-  // Grand double entrance doors on rear wall (z = 10.35)
+  // Grand double entrance doors on rear wall (z = 10.35) — hinged so they can BOOM open!
   const doorFrame = new THREE.Group();
   doorFrame.position.set(0, 0, 10.32);
   group.add(doorFrame);
-  addBox(3.1, 3.45, 0.26, 0, 1.725, 0, walnutDarkMat, false, true, doorFrame);
-  addBox(1.26, 3.1, 0.14, -0.66, 1.55, -0.1, panelMat, false, true, doorFrame);
-  addBox(1.26, 3.1, 0.14, 0.66, 1.55, -0.1, panelMat, false, true, doorFrame);
-  addBox(0.08, 0.38, 0.14, -0.14, 1.38, -0.22, brassMat, false, false, doorFrame);
-  addBox(0.08, 0.38, 0.14, 0.14, 1.38, -0.22, brassMat, false, false, doorFrame);
+  // Dark outer casing pillars & top lintel (with open doorway cavity behind)
+  addBox(0.32, 3.45, 0.28, -1.42, 1.725, 0, walnutDarkMat, false, true, doorFrame);
+  addBox(0.32, 3.45, 0.28, 1.42, 1.725, 0, walnutDarkMat, false, true, doorFrame);
+  addBox(3.16, 0.34, 0.28, 0, 3.28, 0, walnutDarkMat, false, true, doorFrame);
+  // Dramatic dimly lit hallway backdrop behind the doors
+  const hallwayMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0x09070a,
+    })
+  );
+  addBox(2.8, 3.25, 0.12, 0, 1.62, 0.26, hallwayMat, false, false, doorFrame);
+
+  // Left door hinged at x = -1.26 (swings inward toward -Z)
+  const doorLeftPivot = new THREE.Group();
+  doorLeftPivot.position.set(-1.26, 0, -0.06);
+  doorFrame.add(doorLeftPivot);
+  addBox(1.24, 3.1, 0.14, 0.62, 1.55, 0, panelMat, false, true, doorLeftPivot);
+  addBox(0.08, 0.38, 0.14, 1.12, 1.38, -0.11, brassMat, false, false, doorLeftPivot);
+
+  // Right door hinged at x = +1.26 (swings inward toward -Z)
+  const doorRightPivot = new THREE.Group();
+  doorRightPivot.position.set(1.26, 0, -0.06);
+  doorFrame.add(doorRightPivot);
+  addBox(1.24, 3.1, 0.14, -0.62, 1.55, 0, panelMat, false, true, doorRightPivot);
+  addBox(0.08, 0.38, 0.14, -1.12, 1.38, -0.11, brassMat, false, false, doorRightPivot);
+
   // Subtle brass header plaque above doors
   addBox(3.4, 0.22, 0.34, 0, 3.55, -0.06, brassMat, false, false, doorFrame);
 
@@ -821,6 +844,8 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     dustMotes,
     dustBasePositions,
     wallPictureSlots,
+    doorLeftPivot,
+    doorRightPivot,
     disposables,
   };
 }

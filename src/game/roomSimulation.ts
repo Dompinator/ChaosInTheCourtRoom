@@ -1,16 +1,20 @@
 import {
   COURTROOM_BOUNDS,
   COURTROOM_SEATS,
+  computeBribeSpot,
   computeLieDetectorPlacement,
   resolveRolePlacement,
+  type BribeState,
   type ChatFeedItem,
   type ClientMessage,
   type CourtRole,
+  type CourtroomFireState,
   type EvidenceItem,
   type EvidencePropKind,
   type LawsuitState,
   type LieDetectorState,
   type ObjectionEvent,
+  type PaparazziEventState,
   type PhysicsPropKind,
   type PhysicsPropState,
   type PlayerState,
@@ -180,6 +184,22 @@ export class BrowserRoomSimulation {
   private feed: ChatFeedItem[] = [];
   private lieDetector: LieDetectorState | null = null;
   private lieDetectorPending: 'truth' | 'lie' | null = null;
+  private bribe: BribeState | null = null;
+  private fire: CourtroomFireState | null = null;
+  private paparazzi: PaparazziEventState | null = null;
+  private judgeWalkGoal: {
+    judgeId: string;
+    startX: number;
+    startY: number;
+    startZ: number;
+    goalX: number;
+    goalY: number;
+    goalZ: number;
+    goalYaw: number;
+    startedAt: number;
+    durationMs: number;
+    seatId?: string | null;
+  } | null = null;
   private wallPictures: string[] = [];
   private controlledBySender = new Map<string, string>();
   private transport: RoomTransportCallbacks;
@@ -267,6 +287,7 @@ export class BrowserRoomSimulation {
       lastSpeechText: null,
       lastSpeechUntil: 0,
       dynamiteCooldownUntil: 0,
+      molotovCooldownUntil: 0,
       canWalk: false,
       activeEmote: null,
       emoteUntil: 0,
@@ -316,6 +337,15 @@ export class BrowserRoomSimulation {
     if (this.lieDetector && ownedIds.has(this.lieDetector.targetId)) {
       this.lieDetector = null;
       this.lieDetectorPending = null;
+    }
+    if (
+      this.bribe &&
+      (ownedIds.has(this.bribe.targetId) || ownedIds.has(this.bribe.judgeId))
+    ) {
+      this.bribe = null;
+      this.fire = null;
+      this.paparazzi = null;
+      this.judgeWalkGoal = null;
     }
     if (this.players.size === 0) return;
 
@@ -403,11 +433,17 @@ export class BrowserRoomSimulation {
           this.transport.sendTo(senderId, { type: 'error', message: 'Maximum 8 local players in court.' });
           return;
         }
-        const owned = Array.from(this.players.values()).filter(
-          (p) => (p.ownerId ?? p.id) === senderId
-        );
-        const primary = this.players.get(senderId) ?? player;
-        const baseName = primary.name.slice(0, 18);
+        const RANDOM_LOCAL_NAMES = [
+          'Alex', 'Jamie', 'Sam', 'Riley', 'Casey', 'Jordan', 'Morgan', 'Taylor',
+          'Quinn', 'Drew', 'Parker', 'Rowan', 'Charlie', 'Avery', 'Frankie', 'Jules',
+          'Scout', 'Sky', 'Max', 'Leo', 'Kai', 'Milo', 'Ezra', 'Remy',
+        ];
+        const usedNames = new Set(Array.from(this.players.values()).map((p) => p.name.toLowerCase()));
+        const freeNames = RANDOM_LOCAL_NAMES.filter((n) => !usedNames.has(n.toLowerCase()));
+        const pickedName =
+          freeNames.length > 0
+            ? freeNames[Math.floor(Math.random() * freeNames.length)]
+            : `Citizen ${Math.floor(Math.random() * 900 + 100)}`;
         const role: CourtRole =
           !this.lobbyStarted && !this.judgeId ? 'judge' : this.pickNonSpectatorJoinRole();
         const localId = makeId('loc');
@@ -415,7 +451,7 @@ export class BrowserRoomSimulation {
         const botPlayer: PlayerState = {
           id: localId,
           ownerId: senderId,
-          name: `${baseName} (${owned.length + 1})`,
+          name: pickedName,
           role,
           witnessSide:
             role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
@@ -443,6 +479,7 @@ export class BrowserRoomSimulation {
           lastSpeechText: null,
           lastSpeechUntil: 0,
           dynamiteCooldownUntil: 0,
+          molotovCooldownUntil: 0,
           canWalk: false,
           activeEmote: null,
           emoteUntil: 0,
@@ -490,6 +527,10 @@ export class BrowserRoomSimulation {
         this.objections = [];
         this.lieDetector = null;
         this.lieDetectorPending = null;
+        this.bribe = null;
+        this.fire = null;
+        this.paparazzi = null;
+        this.judgeWalkGoal = null;
         this.judgeId = null;
 
         // 1. Pick ONE random player as the Suer FIRST so they can sue anyone except themselves!
@@ -500,6 +541,7 @@ export class BrowserRoomSimulation {
         for (const p of allPlayers) {
           p.canWalk = false;
           p.magnetSuspended = false;
+          p.needsRoleChoice = false;
           p.seatedSeatId = null;
           if (suer && p.id === suer.id) {
             p.role = 'plaintiff';
@@ -530,11 +572,13 @@ export class BrowserRoomSimulation {
       case 'room:pickMidJoinRole': {
         if (!this.lobbyStarted) return;
         const choice = msg.role === 'judge' ? 'judge' : 'witness';
+        player.needsRoleChoice = false;
         if (choice === 'judge') {
           const prevJudge = this.judgeId ? this.players.get(this.judgeId) : null;
           if (prevJudge && prevJudge.id !== player.id) {
             prevJudge.role = 'witness';
             prevJudge.canWalk = false;
+            prevJudge.needsRoleChoice = false;
             this.movePlayerToRoleSpot(prevJudge, 'witness');
           }
           this.judgeId = player.id;
@@ -547,6 +591,7 @@ export class BrowserRoomSimulation {
             if (nextSuer) {
               nextSuer.role = 'plaintiff';
               nextSuer.canWalk = false;
+              nextSuer.needsRoleChoice = false;
               this.movePlayerToRoleSpot(nextSuer, 'plaintiff');
             }
           }
@@ -564,6 +609,7 @@ export class BrowserRoomSimulation {
             if (replacement) {
               replacement.role = 'judge';
               replacement.canWalk = false;
+              replacement.needsRoleChoice = false;
               this.judgeId = replacement.id;
               this.movePlayerToRoleSpot(replacement, 'judge');
             }
@@ -581,6 +627,52 @@ export class BrowserRoomSimulation {
             timestamp: Date.now(),
           });
         }
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'role:choose': {
+        const lawsuit = this.activeLawsuit;
+        if (!lawsuit) return;
+        if (
+          player.id === this.judgeId ||
+          player.id === lawsuit.plaintiffId ||
+          player.id === lawsuit.defendantId
+        ) {
+          player.needsRoleChoice = false;
+          return;
+        }
+        const chosenRole: CourtRole =
+          msg.role === 'lawyer_plaintiff' || msg.role === 'lawyer_defendant'
+            ? msg.role
+            : 'witness';
+        player.role = chosenRole;
+        player.witnessSide =
+          chosenRole === 'lawyer_plaintiff'
+            ? 'plaintiff'
+            : chosenRole === 'lawyer_defendant'
+              ? 'defendant'
+              : 'neutral';
+        player.needsRoleChoice = false;
+        player.canWalk = false;
+        player.magnetSuspended = false;
+        player.seatedSeatId = null;
+        this.movePlayerToRoleSpot(player, chosenRole);
+
+        const feedText =
+          chosenRole === 'lawyer_plaintiff'
+            ? `${player.name} chose to be a Lawyer for ${lawsuit.plaintiffName}${player.seatedSeatId ? '' : ' (standing nearby)'}.`
+            : chosenRole === 'lawyer_defendant'
+              ? `${player.name} chose to be a Lawyer for ${lawsuit.defendantName}${player.seatedSeatId ? '' : ' (standing nearby)'}.`
+              : `${player.name} chose to be a Witness.`;
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: feedText,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
         this.broadcastSnapshot();
         return;
       }
@@ -718,13 +810,14 @@ export class BrowserRoomSimulation {
         for (const p of this.players.values()) {
           p.canWalk = false;
           p.magnetSuspended = false;
+          p.needsRoleChoice = false;
         }
         this.assignLawsuitRoles(lawsuit);
         this.pushFeed({
           id: makeId('msg'),
           senderName: 'Court Clerk',
           senderRole: 'system',
-          text: `Case #${lawsuit.caseNumber} filed: ${lawsuit.plaintiffName} vs ${lawsuit.defendantName} — "${lawsuit.accusation}"`,
+          text: `Case #${lawsuit.caseNumber} filed: ${lawsuit.plaintiffName} vs ${lawsuit.defendantName} — "${lawsuit.accusation}" (Others: pick Witness or Lawyer!)`,
           kind: 'system',
           timestamp: Date.now(),
         });
@@ -1002,53 +1095,91 @@ export class BrowserRoomSimulation {
           : { x: 3.15, y: 1.0, z: -1.45 };
 
         let eliminatedUntil = 0;
+        let isPaparazzi = false;
         if (verdict === 'guilty') {
-          if (defendant) {
-            eliminatedUntil = Date.now() + 4500;
-            defendant.eliminatedUntil = eliminatedUntil;
-            defendant.seatedSeatId = null;
+          isPaparazzi = Math.random() < 0.1;
+          if (isPaparazzi && defendant) {
+            const now = Date.now();
             defendant.losses += 1;
             defendant.guiltyCount += 1;
-            if (defendant.heldPropId) {
-              const held = this.props.get(defendant.heldPropId);
-              if (held) held.heldById = null;
-              defendant.heldPropId = null;
-            }
-            defendant.megaphoneActive = false;
+            defendant.canWalk = false;
+            defendant.activeEmote = 'cry';
+            defendant.emoteUntil = now + 30_500;
             this.transport.broadcast({ type: 'player:updated', player: defendant });
-          }
-          if (plaintiff) {
-            plaintiff.wins += 1;
-            this.transport.broadcast({ type: 'player:updated', player: plaintiff });
-          }
-          for (const prop of this.props.values()) {
-            if (prop.heldById) continue;
-            const dx = prop.x - defendantPos.x;
-            const dz = prop.z - defendantPos.z;
-            const dist = Math.hypot(dx, dz);
-            if (dist < 6.5) {
-              const strength = (1 - dist / 6.5) * 9.5;
-              const inv = dist > 0.05 ? 1 / dist : 1;
-              prop.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
-              prop.vy += 3.5 + strength * 0.55;
-              prop.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
-              prop.avx += (Math.random() - 0.5) * 9;
-              prop.avz += (Math.random() - 0.5) * 9;
-              if (prop.canKnock) prop.knockedOver = true;
+            if (plaintiff) {
+              plaintiff.wins += 1;
+              this.transport.broadcast({ type: 'player:updated', player: plaintiff });
             }
+            const papEvent: PaparazziEventState = {
+              active: true,
+              targetId: defendant.id,
+              targetName: defendant.name,
+              x: defendant.x,
+              y: defendant.y,
+              z: defendant.z,
+              startedAt: now,
+              durationMs: 30_000,
+              booAtMs: 20_000,
+              exploded: false,
+            };
+            this.paparazzi = papEvent;
+            this.transport.broadcast({ type: 'effect:paparazziStart', event: papEvent });
+          } else {
+            if (defendant) {
+              eliminatedUntil = Date.now() + 4500;
+              defendant.eliminatedUntil = eliminatedUntil;
+              defendant.seatedSeatId = null;
+              defendant.losses += 1;
+              defendant.guiltyCount += 1;
+              if (defendant.heldPropId) {
+                const held = this.props.get(defendant.heldPropId);
+                if (held) held.heldById = null;
+                defendant.heldPropId = null;
+              }
+              defendant.megaphoneActive = false;
+              this.transport.broadcast({ type: 'player:updated', player: defendant });
+            }
+            if (plaintiff) {
+              plaintiff.wins += 1;
+              this.transport.broadcast({ type: 'player:updated', player: plaintiff });
+            }
+            for (const prop of this.props.values()) {
+              if (prop.heldById) continue;
+              const dx = prop.x - defendantPos.x;
+              const dz = prop.z - defendantPos.z;
+              const dist = Math.hypot(dx, dz);
+              if (dist < 6.5) {
+                const strength = (1 - dist / 6.5) * 9.5;
+                const inv = dist > 0.05 ? 1 / dist : 1;
+                prop.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
+                prop.vy += 3.5 + strength * 0.55;
+                prop.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
+                prop.avx += (Math.random() - 0.5) * 9;
+                prop.avz += (Math.random() - 0.5) * 9;
+                if (prop.canKnock) prop.knockedOver = true;
+              }
+            }
+            this.transport.broadcast({
+              type: 'effect:paperBurst',
+              x: defendantPos.x,
+              y: defendantPos.y + 0.5,
+              z: defendantPos.z,
+            });
           }
-          this.transport.broadcast({
-            type: 'effect:paperBurst',
-            x: defendantPos.x,
-            y: defendantPos.y + 0.5,
-            z: defendantPos.z,
-          });
         } else {
           if (defendant) {
             defendant.wins += 1;
             defendant.canWalk = true;
             defendant.seatedSeatId = null;
             this.transport.broadcast({ type: 'player:updated', player: defendant });
+          }
+          for (const p of this.players.values()) {
+            if (p.role === 'lawyer_defendant' && p.id !== defendant?.id) {
+              p.wins += 1;
+              p.canWalk = true;
+              p.seatedSeatId = null;
+              this.transport.broadcast({ type: 'player:updated', player: p });
+            }
           }
           if (plaintiff) {
             plaintiff.losses += 1;
@@ -1075,6 +1206,7 @@ export class BrowserRoomSimulation {
           defendantId: lawsuit.defendantId,
           defendantPos,
           eliminatedUntil,
+          paparazzi: isPaparazzi,
         });
         this.pushFeed({
           id: makeId('msg'),
@@ -1082,8 +1214,10 @@ export class BrowserRoomSimulation {
           senderRole: 'judge',
           text:
             verdict === 'guilty'
-              ? `GUILTY! ${lawsuit.defendantName} has been exploded out of court.`
-              : `NOT GUILTY! ${lawsuit.defendantName} stands up and walks free! ${lawsuit.plaintiffName} stays seated.`,
+              ? isPaparazzi
+                ? `🚨 GUILTY! BOOM — the back doors just burst open and 10 PAPARAZZI are storming ${lawsuit.defendantName}!!`
+                : `GUILTY! ${lawsuit.defendantName} has been exploded out of court.`
+              : `NOT GUILTY! ${lawsuit.defendantName} & defense lawyers stand up and walk free! ${lawsuit.plaintiffName} stays seated.`,
           kind: 'verdict',
           timestamp: Date.now(),
         });
@@ -1092,12 +1226,18 @@ export class BrowserRoomSimulation {
         this.objections = [];
         this.lieDetector = null;
         this.lieDetectorPending = null;
+        this.bribe = null;
+        this.judgeWalkGoal = null;
         this.judgeId = null;
 
         for (const p of this.players.values()) {
+          p.needsRoleChoice = false;
           if (p.magnetSuspended) {
             p.magnetSuspended = false;
-            if (!(verdict === 'not_guilty' && p.id === defendant?.id)) {
+            const walksFree =
+              verdict === 'not_guilty' &&
+              (p.id === defendant?.id || p.role === 'lawyer_defendant');
+            if (!walksFree) {
               this.movePlayerToRoleSpot(p, p.role);
             }
           }
@@ -1109,7 +1249,7 @@ export class BrowserRoomSimulation {
         player.magnetSuspended = false;
         this.movePlayerToRoleSpot(player, 'witness');
 
-        if (verdict === 'guilty' && defendant && defendant.eliminatedUntil <= Date.now()) {
+        if (!isPaparazzi && verdict === 'guilty' && defendant && defendant.eliminatedUntil <= Date.now()) {
           defendant.role = 'witness';
           defendant.witnessSide = 'neutral';
           defendant.canWalk = false;
@@ -1123,13 +1263,23 @@ export class BrowserRoomSimulation {
         }
 
         const avoidIds = new Set<string>([prevPlaintiffId]);
-        if (verdict === 'not_guilty' && defendant) {
+        if (isPaparazzi && defendant) {
           avoidIds.add(defendant.id);
+        }
+        if (verdict === 'not_guilty') {
+          if (defendant) avoidIds.add(defendant.id);
+          for (const p of this.players.values()) {
+            if (p.role === 'lawyer_defendant') avoidIds.add(p.id);
+          }
         }
         const allCandidates = Array.from(this.players.values());
         const preferred = allCandidates.filter((p) => !avoidIds.has(p.id));
         const fallback = allCandidates.filter(
-          (p) => !(verdict === 'not_guilty' && defendant && p.id === defendant.id)
+          (p) =>
+            !(
+              verdict === 'not_guilty' &&
+              ((defendant && p.id === defendant.id) || p.role === 'lawyer_defendant')
+            )
         );
         const suerPool = preferred.length > 0 ? preferred : fallback.length > 0 ? fallback : allCandidates;
         const nextSuer = suerPool[Math.floor(Math.random() * suerPool.length)] ?? null;
@@ -1203,7 +1353,8 @@ export class BrowserRoomSimulation {
         const dz = Number.isFinite(msg.dirZ) ? msg.dirZ : Math.cos(player.yaw);
         const len = Math.hypot(dx, dy, dz) || 1;
         const power = clamp(
-          Number(msg.power) || (prop.kind === 'tomato' || prop.kind === 'dynamite' ? 15.8 : 11.5),
+          Number(msg.power) ||
+            (prop.kind === 'tomato' || prop.kind === 'dynamite' || prop.kind === 'molotov' ? 15.8 : 11.5),
           4,
           20
         );
@@ -1233,11 +1384,13 @@ export class BrowserRoomSimulation {
         const kind =
           msg.kind === 'dynamite'
             ? 'dynamite'
-            : msg.kind === 'confetti_cannon'
-              ? 'confetti_cannon'
-              : msg.kind === 'megaphone'
-                ? 'megaphone'
-                : 'tomato';
+            : msg.kind === 'molotov'
+              ? 'molotov'
+              : msg.kind === 'confetti_cannon'
+                ? 'confetti_cannon'
+                : msg.kind === 'megaphone'
+                  ? 'megaphone'
+                  : 'tomato';
         const now = Date.now();
         if (kind === 'dynamite') {
           if (player.dynamiteCooldownUntil > now) {
@@ -1252,12 +1405,27 @@ export class BrowserRoomSimulation {
           }
           player.dynamiteCooldownUntil = now + 120_000;
         }
+        if (kind === 'molotov') {
+          const until = player.molotovCooldownUntil ?? 0;
+          if (until > now) {
+            const secs = Math.ceil((until - now) / 1000);
+            const m = Math.floor(secs / 60);
+            const s = secs % 60;
+            this.transport.sendTo(senderId, {
+              type: 'error',
+              message: `Molotov on cooldown — ${m}:${String(s).padStart(2, '0')} left.`,
+            });
+            return;
+          }
+          player.molotovCooldownUntil = now + 300_000; // 5-minute cooldown
+        }
         if (player.heldPropId) {
           const prev = this.props.get(player.heldPropId);
           if (prev) {
             if (
               prev.kind === 'tomato' ||
               prev.kind === 'dynamite' ||
+              prev.kind === 'molotov' ||
               prev.kind === 'confetti_cannon' ||
               prev.kind === 'megaphone'
             ) {
@@ -1273,11 +1441,13 @@ export class BrowserRoomSimulation {
         const propId = makeId(
           kind === 'dynamite'
             ? 'dyn'
-            : kind === 'confetti_cannon'
-              ? 'cnf'
-              : kind === 'megaphone'
-                ? 'meg'
-                : 'tom'
+            : kind === 'molotov'
+              ? 'mol'
+              : kind === 'confetti_cannon'
+                ? 'cnf'
+                : kind === 'megaphone'
+                  ? 'meg'
+                  : 'tom'
         );
         const prop: PhysicsPropState = {
           id: propId,
@@ -1285,11 +1455,13 @@ export class BrowserRoomSimulation {
           label:
             kind === 'dynamite'
               ? 'Dynamite Bundle'
-              : kind === 'confetti_cannon'
-                ? 'Confetti Cannon'
-                : kind === 'megaphone'
-                  ? 'Megaphone'
-                  : 'Fresh Tomato',
+              : kind === 'molotov'
+                ? 'Molotov Cocktail'
+                : kind === 'confetti_cannon'
+                  ? 'Confetti Cannon'
+                  : kind === 'megaphone'
+                    ? 'Megaphone'
+                    : 'Fresh Tomato',
           x: player.x + Math.sin(player.yaw) * 0.62,
           y: player.y + (player.seatedSeatId ? 1.32 : 1.48),
           z: player.z + Math.cos(player.yaw) * 0.62,
@@ -1305,9 +1477,30 @@ export class BrowserRoomSimulation {
           avz: 0,
           heldById: player.id,
           knockedOver: false,
-          mass: kind === 'dynamite' ? 1.1 : kind === 'confetti_cannon' ? 0.75 : kind === 'megaphone' ? 0.65 : 0.25,
-          radius: kind === 'dynamite' ? 0.14 : kind === 'confetti_cannon' || kind === 'megaphone' ? 0.15 : 0.11,
-          halfHeight: kind === 'dynamite' ? 0.14 : kind === 'confetti_cannon' || kind === 'megaphone' ? 0.14 : 0.1,
+          mass:
+            kind === 'dynamite'
+              ? 1.1
+              : kind === 'molotov'
+                ? 0.85
+                : kind === 'confetti_cannon'
+                  ? 0.75
+                  : kind === 'megaphone'
+                    ? 0.65
+                    : 0.25,
+          radius:
+            kind === 'dynamite' || kind === 'molotov'
+              ? 0.14
+              : kind === 'confetti_cannon' || kind === 'megaphone'
+                ? 0.15
+                : 0.11,
+          halfHeight:
+            kind === 'dynamite'
+              ? 0.14
+              : kind === 'molotov'
+                ? 0.19
+                : kind === 'confetti_cannon' || kind === 'megaphone'
+                  ? 0.14
+                  : 0.1,
           homeX: player.x,
           homeY: player.y + 1.2,
           homeZ: player.z,
@@ -1374,6 +1567,8 @@ export class BrowserRoomSimulation {
         player.isSprinting = false;
 
         this.lieDetectorPending = null;
+        this.bribe = null;
+        this.judgeWalkGoal = null;
         this.lieDetector = {
           active: true,
           targetId: target.id,
@@ -1387,7 +1582,6 @@ export class BrowserRoomSimulation {
           rollId: (this.lieDetector?.rollId ?? 0) + 1,
           testingUntil: 0,
         };
-
         this.pushFeed({
           id: makeId('msg'),
           senderName: `Judge ${player.name}`,
@@ -1409,7 +1603,6 @@ export class BrowserRoomSimulation {
         this.lieDetector.result = null;
         this.lieDetector.rollId += 1;
         this.lieDetector.testingUntil = now + 900;
-
         this.transport.broadcast({
           type: 'effect:lieDetector',
           phase: 'scan',
@@ -1431,10 +1624,117 @@ export class BrowserRoomSimulation {
         return;
       }
 
+      case 'bribe:start': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can ask for a bribe!' });
+          return;
+        }
+        const target = this.players.get(msg.targetId);
+        if (!target || target.id === player.id) return;
+
+        this.lieDetector = null;
+        this.lieDetectorPending = null;
+        const spot = computeBribeSpot(target);
+        const now = Date.now();
+        const dist = Math.hypot(spot.judgeX - player.x, spot.judgeZ - player.z);
+        const durationMs = clamp(Math.round((dist / 3.9) * 1000), 650, 2200);
+
+        player.seatedSeatId = null;
+        player.canWalk = false;
+        player.isMoving = true;
+        player.isSprinting = false;
+        this.judgeWalkGoal = {
+          judgeId: player.id,
+          startX: player.x,
+          startY: player.y,
+          startZ: player.z,
+          goalX: spot.judgeX,
+          goalY: spot.judgeY,
+          goalZ: spot.judgeZ,
+          goalYaw: spot.judgeYaw,
+          startedAt: now,
+          durationMs,
+        };
+        this.bribe = {
+          active: true,
+          targetId: target.id,
+          targetName: target.name,
+          judgeId: player.id,
+          judgeName: player.name,
+          startedAt: now,
+          amount: null,
+          completedAt: null,
+          goalX: spot.judgeX,
+          goalY: spot.judgeY,
+          goalZ: spot.judgeZ,
+          goalYaw: spot.judgeYaw,
+        };
+
+        this.transport.broadcast({ type: 'player:updated', player });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'bribe:submit': {
+        if (!this.bribe || !this.bribe.active || this.bribe.amount !== null) return;
+        if (player.id !== this.bribe.targetId) return;
+        const rawAmount = Number(msg.amount);
+        const amount = clamp(Math.round(Number.isFinite(rawAmount) ? rawAmount : 100), 1, 10_000_000);
+        const judge = this.players.get(this.bribe.judgeId);
+        const sx = judge ? (judge.x + player.x) * 0.5 : player.x;
+        const sy = judge ? Math.max(judge.y, player.y) + 1.2 : player.y + 1.2;
+        const sz = judge ? (judge.z + player.z) * 0.5 : player.z;
+        const judgeName = judge?.name ?? this.bribe.judgeName;
+
+        this.bribe.amount = amount;
+        this.bribe.completedAt = Date.now();
+        this.bribe.active = false;
+
+        if (judge) {
+          this.startJudgeReturnWalk(judge);
+        }
+
+        this.transport.broadcast({
+          type: 'effect:bribe',
+          targetId: player.id,
+          targetName: player.name,
+          judgeId: this.bribe.judgeId,
+          judgeName,
+          amount,
+          x: sx,
+          y: sy,
+          z: sz,
+        });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: `💰 Someone slipped Judge ${judgeName} a quiet envelope… ($${amount.toLocaleString()})`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'bribe:cancel': {
+        if (!this.bribe) return;
+        if (player.id !== this.bribe.targetId && player.id !== this.judgeId) return;
+        const judge = this.players.get(this.bribe.judgeId);
+        this.bribe = null;
+        if (judge) {
+          this.startJudgeReturnWalk(judge);
+        }
+        this.broadcastSnapshot();
+        return;
+      }
+
       case 'judge:returnBench': {
         if (player.id !== this.judgeId) return;
         this.lieDetector = null;
         this.lieDetectorPending = null;
+        this.bribe = null;
+        this.judgeWalkGoal = null;
         player.canWalk = false;
         this.movePlayerToRoleSpot(player, 'judge');
         this.broadcastSnapshot();
@@ -1588,6 +1888,8 @@ export class BrowserRoomSimulation {
       }
     }
     player.role = newRole;
+    player.needsRoleChoice = false;
+    player.canWalk = false;
     player.magnetSuspended = false;
     if (witnessSide) player.witnessSide = witnessSide;
     this.movePlayerToRoleSpot(player, newRole);
@@ -1605,6 +1907,44 @@ export class BrowserRoomSimulation {
     player.isSprinting = false;
     player.vy = 0;
     this.transport.broadcast({ type: 'player:updated', player });
+  }
+
+  private startJudgeReturnWalk(judge: PlayerState): void {
+    const placement = resolveRolePlacement('judge', judge.id, this.players.values());
+    const dist = Math.hypot(placement.x - judge.x, placement.z - judge.z);
+    if (dist < 0.08 && Math.abs(placement.y - judge.y) < 0.08) {
+      judge.seatedSeatId = placement.seatId;
+      judge.x = placement.x;
+      judge.y = placement.y;
+      judge.z = placement.z;
+      judge.yaw = placement.yaw;
+      judge.isMoving = false;
+      judge.isSprinting = false;
+      judge.canWalk = false;
+      this.judgeWalkGoal = null;
+      this.transport.broadcast({ type: 'player:updated', player: judge });
+      return;
+    }
+    const now = Date.now();
+    const durationMs = clamp(Math.round((dist / 3.9) * 1000), 650, 2200);
+    judge.seatedSeatId = null;
+    judge.canWalk = false;
+    judge.isMoving = true;
+    judge.isSprinting = false;
+    this.judgeWalkGoal = {
+      judgeId: judge.id,
+      startX: judge.x,
+      startY: judge.y,
+      startZ: judge.z,
+      goalX: placement.x,
+      goalY: placement.y,
+      goalZ: placement.z,
+      goalYaw: placement.yaw,
+      startedAt: now,
+      durationMs,
+      seatId: placement.seatId,
+    };
+    this.transport.broadcast({ type: 'player:updated', player: judge });
   }
 
   private pickNextSuer(excludeId?: string, randomPick = false): PlayerState | null {
@@ -1629,6 +1969,7 @@ export class BrowserRoomSimulation {
       pl.magnetSuspended = false;
       pl.eliminatedUntil = 0;
       pl.witnessSide = 'neutral';
+      pl.needsRoleChoice = false;
     }
 
     const p = this.players.get(lawsuit.plaintiffId);
@@ -1653,14 +1994,13 @@ export class BrowserRoomSimulation {
       this.movePlayerToRoleSpot(chosenJudge, 'judge');
     }
 
-    const extraRoles: CourtRole[] = ['lawyer_plaintiff', 'lawyer_defendant', 'witness'];
-    others.forEach((extra, idx) => {
-      const role = extraRoles[idx % extraRoles.length];
-      extra.role = role;
-      extra.witnessSide =
-        role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral';
-      this.movePlayerToRoleSpot(extra, role);
-    });
+    for (const extra of others) {
+      extra.role = 'witness';
+      extra.witnessSide = 'neutral';
+      extra.needsRoleChoice = true;
+      extra.canWalk = false;
+      this.movePlayerToRoleSpot(extra, 'witness');
+    }
   }
 
   private promoteNextLawsuit(): void {
@@ -1694,6 +2034,9 @@ export class BrowserRoomSimulation {
       props: Array.from(this.props.values()),
       feed: this.feed,
       lieDetector: this.lieDetector,
+      bribe: this.bribe,
+      fire: this.fire,
+      paparazzi: this.paparazzi,
       wallPictures: this.wallPictures,
       serverTime: Date.now(),
     };
@@ -1708,6 +2051,125 @@ export class BrowserRoomSimulation {
     const dt = Math.min(0.08, (now - this.lastTick) / 1000);
     this.lastTick = now;
     this.tickCounter++;
+
+    if (this.fire) {
+      const fireEnd =
+        this.fire.startedAt +
+        this.fire.spreadDurationMs +
+        this.fire.holdDurationMs +
+        this.fire.fadeDurationMs;
+      if (now >= fireEnd) {
+        this.fire = null;
+        this.broadcastSnapshot();
+      }
+    }
+
+    if (this.paparazzi) {
+      const pap = this.paparazzi;
+      const elapsed = now - pap.startedAt;
+      if (!pap.exploded && elapsed >= pap.durationMs) {
+        pap.exploded = true;
+        const target = this.players.get(pap.targetId);
+        const bx = target ? target.x : pap.x;
+        const by = target ? target.y + 1.0 : pap.y + 1.0;
+        const bz = target ? target.z : pap.z;
+        const eliminatedUntil = now + 4500;
+        if (target) {
+          target.eliminatedUntil = eliminatedUntil;
+          target.seatedSeatId = null;
+          target.activeEmote = null;
+          if (target.heldPropId) {
+            const held = this.props.get(target.heldPropId);
+            if (held) held.heldById = null;
+            target.heldPropId = null;
+          }
+          target.megaphoneActive = false;
+          this.transport.broadcast({ type: 'player:updated', player: target });
+        }
+        for (const prop of this.props.values()) {
+          if (prop.heldById) continue;
+          const dx = prop.x - bx;
+          const dz = prop.z - bz;
+          const dist = Math.hypot(dx, dz);
+          if (dist < 7.5) {
+            const strength = (1 - dist / 7.5) * 11.5;
+            const inv = dist > 0.05 ? 1 / dist : 1;
+            prop.vx += (dist > 0.05 ? dx * inv : Math.random() - 0.5) * strength;
+            prop.vy += 4.2 + strength * 0.65;
+            prop.vz += (dist > 0.05 ? dz * inv : Math.random() - 0.5) * strength;
+            prop.avx += (Math.random() - 0.5) * 11;
+            prop.avz += (Math.random() - 0.5) * 11;
+            if (prop.canKnock) prop.knockedOver = true;
+          }
+        }
+        this.transport.broadcast({
+          type: 'effect:paparazziExplode',
+          targetId: pap.targetId,
+          targetName: pap.targetName,
+          x: bx,
+          y: by,
+          z: bz,
+          eliminatedUntil,
+        });
+        this.transport.broadcast({ type: 'effect:paperBurst', x: bx, y: by + 0.6, z: bz });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Court Clerk',
+          senderRole: 'system',
+          text: `😭💥 ${pap.targetName} couldn’t take the booing and EXPLODED IN ANXIETY AND PANIC!`,
+          kind: 'verdict',
+          timestamp: now,
+        });
+        this.broadcastSnapshot();
+      } else if (elapsed >= pap.durationMs + 4500) {
+        this.paparazzi = null;
+        this.broadcastSnapshot();
+      }
+    }
+
+    if (this.judgeWalkGoal) {
+      const wg = this.judgeWalkGoal;
+      const judge = this.players.get(wg.judgeId);
+      if (!judge) {
+        this.judgeWalkGoal = null;
+      } else {
+        const t = clamp((now - wg.startedAt) / wg.durationMs, 0, 1);
+        const smooth = t * t * (3 - 2 * t);
+        const prevX = judge.x;
+        const prevZ = judge.z;
+        judge.x = wg.startX + (wg.goalX - wg.startX) * smooth;
+        judge.y = wg.startY + (wg.goalY - wg.startY) * smooth;
+        judge.z = wg.startZ + (wg.goalZ - wg.startZ) * smooth;
+        const dx = judge.x - prevX;
+        const dz = judge.z - prevZ;
+        if (t < 0.92 && Math.hypot(dx, dz) > 0.005) {
+          judge.yaw = Math.atan2(dx, dz);
+        } else {
+          judge.yaw = wg.goalYaw;
+        }
+        judge.isMoving = t < 1;
+        judge.isSprinting = false;
+        this.transport.broadcast({
+          type: 'player:moved',
+          id: judge.id,
+          x: judge.x,
+          y: judge.y,
+          z: judge.z,
+          yaw: judge.yaw,
+          vy: 0,
+          isMoving: judge.isMoving,
+          isSprinting: false,
+        });
+        if (t >= 1) {
+          judge.isMoving = false;
+          if (wg.seatId) {
+            judge.seatedSeatId = wg.seatId;
+          }
+          this.judgeWalkGoal = null;
+          this.transport.broadcast({ type: 'player:updated', player: judge });
+        }
+      }
+    }
 
     if (this.lieDetector && this.lieDetector.active && this.lieDetector.testingUntil > 0 && now >= this.lieDetector.testingUntil) {
       const result: 'truth' | 'lie' = this.lieDetectorPending ?? (Math.random() < 0.5 ? 'truth' : 'lie');
@@ -1798,7 +2260,8 @@ export class BrowserRoomSimulation {
         }
         const flightMs = prop.thrownAt ? now - prop.thrownAt : 0;
         const isThrownConsumable =
-          (prop.kind === 'tomato' || prop.kind === 'dynamite') && Boolean(prop.thrownAt);
+          (prop.kind === 'tomato' || prop.kind === 'dynamite' || prop.kind === 'molotov') &&
+          Boolean(prop.thrownAt);
         let hitPlayer: PlayerState | null = null;
         if (speedSq > 16 || (isThrownConsumable && flightMs > 70)) {
           for (const p of this.players.values()) {
@@ -1877,6 +2340,37 @@ export class BrowserRoomSimulation {
                 this.transport.broadcast({ type: 'player:updated', player: p });
               }
             }
+            continue;
+          }
+          if (prop.kind === 'molotov') {
+            const fx = prop.x;
+            const fy = Math.max(0.05, Math.min(prop.y, 1.4));
+            const fz = prop.z;
+            const thrower = prop.thrownById ? this.players.get(prop.thrownById)?.name : undefined;
+            this.props.delete(prop.id);
+            this.transport.broadcast({ type: 'prop:removed', propId: prop.id });
+            const fire: CourtroomFireState = {
+              active: true,
+              originX: fx,
+              originY: fy,
+              originZ: fz,
+              startedAt: now,
+              spreadDurationMs: 60_000,
+              holdDurationMs: 8_000,
+              fadeDurationMs: 18_000,
+              thrownByName: thrower,
+            };
+            this.fire = fire;
+            this.transport.broadcast({ type: 'effect:molotovFire', fire });
+            this.pushFeed({
+              id: makeId('msg'),
+              senderName: 'Court Clerk',
+              senderRole: 'system',
+              text: `🔥 ${thrower ? `${thrower} shattered a Molotov!` : 'A Molotov shattered!'} Flames are spreading across the entire courtroom!`,
+              kind: 'system',
+              timestamp: now,
+            });
+            this.broadcastSnapshot();
             continue;
           }
         }

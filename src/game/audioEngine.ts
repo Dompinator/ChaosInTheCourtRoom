@@ -735,6 +735,252 @@ export class CourtroomAudio {
     });
   }
 
+  /**
+   * Subtle spatial cash-register / coin "ka-ching!" sound heard faintly across the room.
+   */
+  public playBribeKaching(pan = 0, distanceScale = 1): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      const vol = Math.max(0.06, Math.min(1, distanceScale)) * 0.24;
+
+      const dest = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+      if (dest) {
+        dest.pan.setValueAtTime(Math.max(-0.95, Math.min(0.95, pan)), t);
+        dest.connect(out);
+        dest.connect(rev);
+      }
+      const target: AudioNode = dest ?? out;
+
+      // Short metallic drawer click ("ka-")
+      const clickLen = Math.max(1, Math.floor(ctx.sampleRate * 0.032));
+      const clickBuf = ctx.createBuffer(1, clickLen, ctx.sampleRate);
+      const clickData = clickBuf.getChannelData(0);
+      for (let i = 0; i < clickLen; i++) {
+        clickData[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / clickLen, 2.2);
+      }
+      const clickSrc = ctx.createBufferSource();
+      clickSrc.buffer = clickBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 3800;
+      bp.Q.value = 2.4;
+      const clickGain = ctx.createGain();
+      clickGain.gain.setValueAtTime(vol * 0.9, t);
+      clickGain.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+      clickSrc.connect(bp);
+      bp.connect(clickGain);
+      clickGain.connect(target);
+      clickSrc.start(t);
+      clickSrc.stop(t + 0.04);
+
+      // Faint bright dual bell shimmer ("-ching!")
+      const bellNotes = [
+        { freq: 1567.98, offset: 0.04, dur: 0.42, gain: vol * 0.85 },
+        { freq: 2093.0, offset: 0.075, dur: 0.62, gain: vol * 0.95 },
+        { freq: 3135.96, offset: 0.08, dur: 0.48, gain: vol * 0.42 },
+      ];
+      for (const n of bellNotes) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, t + n.offset);
+        g.gain.setValueAtTime(0.001, t + n.offset);
+        g.gain.linearRampToValueAtTime(n.gain, t + n.offset + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0008, t + n.offset + n.dur);
+        osc.connect(g);
+        g.connect(target);
+        osc.start(t + n.offset);
+        osc.stop(t + n.offset + n.dur + 0.02);
+      }
+    });
+  }
+
+  private fireNoiseSrc: AudioBufferSourceNode | null = null;
+  private fireGain: GainNode | null = null;
+
+  public playMolotovShatter(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      // Glass shatter burst: sharp bright high-frequency cracks + tinkles
+      this.playNoiseBurst(t, 0.12, 4800, 1.4, 0.85, true);
+      this.playNoiseBurst(t + 0.03, 0.16, 3600, 1.8, 0.6, true);
+      const shards = [2450, 3180, 4120, 5200, 3680];
+      shards.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'triangle';
+        const st = t + i * 0.022 + Math.random() * 0.02;
+        osc.frequency.setValueAtTime(freq, st);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.72, st + 0.11);
+        g.gain.setValueAtTime(0.001, st);
+        g.gain.linearRampToValueAtTime(0.11, st + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.001, st + 0.13);
+        osc.connect(g);
+        g.connect(out);
+        osc.start(st);
+        osc.stop(st + 0.14);
+      });
+
+      // Flammable FOOM ignition whoosh
+      this.playNoiseBurst(t + 0.04, 0.95, 320, 0.6, 1.35, true);
+      this.playNoiseBurst(t + 0.08, 0.75, 780, 0.7, 0.95, true);
+      const whoosh = ctx.createOscillator();
+      const whooshG = ctx.createGain();
+      whoosh.type = 'sine';
+      whoosh.frequency.setValueAtTime(140, t + 0.03);
+      whoosh.frequency.exponentialRampToValueAtTime(42, t + 0.68);
+      whooshG.gain.setValueAtTime(0.65, t + 0.03);
+      whooshG.gain.exponentialRampToValueAtTime(0.001, t + 0.72);
+      whoosh.connect(whooshG);
+      whooshG.connect(out);
+      whooshG.connect(rev);
+      whoosh.start(t + 0.03);
+      whoosh.stop(t + 0.75);
+    });
+  }
+
+  public updateFireAmbience(intensity: number): void {
+    const clamped = Math.max(0, Math.min(1, intensity));
+    if (clamped <= 0.01) {
+      if (this.fireGain && this.ctx) {
+        this.fireGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.15);
+      }
+      if (this.fireNoiseSrc && clamped === 0) {
+        try {
+          this.fireNoiseSrc.stop();
+        } catch {}
+        this.fireNoiseSrc = null;
+        this.fireGain = null;
+      }
+      return;
+    }
+    if (!this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (!this.fireNoiseSrc) {
+      const ctx = this.ctx;
+      const len = ctx.sampleRate * 2;
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        // Soft roaring brown-ish fire bed with occasional crackle pops
+        last = last * 0.88 + w * 0.12;
+        const pop = Math.random() < 0.0014 ? (Math.random() - 0.5) * 0.95 : 0;
+        data[i] = Math.max(-1, Math.min(1, last * 1.9 + pop));
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 540;
+      filter.Q.value = 0.55;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      src.start();
+      this.fireNoiseSrc = src;
+      this.fireGain = gain;
+    }
+    if (this.fireGain) {
+      this.fireGain.gain.setTargetAtTime(0.08 + clamped * 0.24, this.ctx.currentTime, 0.2);
+    }
+  }
+
+  public playDoorBoom(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      // Huge booming hardwood slam against the wall!
+      const sub = ctx.createOscillator();
+      const subG = ctx.createGain();
+      sub.type = 'sine';
+      sub.frequency.setValueAtTime(165, t);
+      sub.frequency.exponentialRampToValueAtTime(24, t + 0.85);
+      subG.gain.setValueAtTime(2.6, t);
+      subG.gain.exponentialRampToValueAtTime(0.001, t + 0.92);
+      sub.connect(subG);
+      subG.connect(out);
+      subG.connect(rev);
+      sub.start(t);
+      sub.stop(t + 0.95);
+
+      this.playNoiseBurst(t, 0.18, 220, 0.7, 2.2, true);
+      this.playNoiseBurst(t + 0.02, 0.35, 950, 1.0, 1.4, true);
+      this.playNoiseBurst(t + 0.06, 0.22, 2400, 1.5, 0.75, true);
+      // Secondary wooden wall slap bounce
+      this.playNoiseBurst(t + 0.22, 0.14, 380, 1.1, 0.85, true);
+    });
+  }
+
+  private lastShutterAt = 0;
+  public playCameraShutter(): void {
+    const nowMs = performance.now();
+    if (nowMs - this.lastShutterAt < 110) return;
+    this.lastShutterAt = nowMs;
+    this.runWhenReady((ctx, out) => {
+      const t = ctx.currentTime;
+      this.playNoiseBurst(t, 0.032, 3400, 1.9, 0.22, false);
+      this.playNoiseBurst(t + 0.042, 0.028, 2600, 2.1, 0.18, false);
+      // Tiny high flash capacitor chirp
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(2400, t + 0.05);
+      osc.frequency.exponentialRampToValueAtTime(5200, t + 0.16);
+      g.gain.setValueAtTime(0.012, t + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.17);
+      osc.connect(g);
+      g.connect(out);
+      osc.start(t + 0.05);
+      osc.stop(t + 0.18);
+    });
+  }
+
+  public playCrowdBoo(): void {
+    this.runWhenReady((ctx, out, rev) => {
+      const t = ctx.currentTime;
+      const voices = [
+        { freq: 146, offset: 0.0, dur: 2.6, vol: 0.18 },
+        { freq: 162, offset: 0.12, dur: 2.8, vol: 0.16 },
+        { freq: 132, offset: 0.25, dur: 3.1, vol: 0.2 },
+        { freq: 198, offset: 0.08, dur: 2.4, vol: 0.14 },
+        { freq: 224, offset: 0.35, dur: 2.9, vol: 0.12 },
+        { freq: 152, offset: 1.45, dur: 3.0, vol: 0.18 },
+        { freq: 174, offset: 1.65, dur: 2.9, vol: 0.16 },
+        { freq: 138, offset: 3.2, dur: 3.2, vol: 0.19 },
+        { freq: 186, offset: 3.4, dur: 3.0, vol: 0.15 },
+        { freq: 160, offset: 5.1, dur: 3.4, vol: 0.18 },
+        { freq: 196, offset: 5.3, dur: 3.2, vol: 0.15 },
+        { freq: 142, offset: 6.9, dur: 2.8, vol: 0.19 },
+      ];
+      for (const v of voices) {
+        const st = t + v.offset;
+        const osc = ctx.createOscillator();
+        const filt = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(v.freq, st);
+        osc.frequency.linearRampToValueAtTime(v.freq * 0.90, st + v.dur);
+        filt.type = 'bandpass';
+        filt.frequency.setValueAtTime(420, st);
+        filt.frequency.linearRampToValueAtTime(300, st + v.dur);
+        filt.Q.value = 3.2;
+        g.gain.setValueAtTime(0.001, st);
+        g.gain.linearRampToValueAtTime(v.vol, st + 0.18);
+        g.gain.setValueAtTime(v.vol * 0.88, st + v.dur - 0.55);
+        g.gain.exponentialRampToValueAtTime(0.001, st + v.dur);
+        osc.connect(filt);
+        filt.connect(g);
+        g.connect(out);
+        g.connect(rev);
+        osc.start(st);
+        osc.stop(st + v.dur + 0.04);
+      }
+    });
+  }
+
   private playNoiseBurst(
     startTime: number,
     duration: number,
@@ -769,6 +1015,13 @@ export class CourtroomAudio {
   }
 
   public dispose(): void {
+    if (this.fireNoiseSrc) {
+      try {
+        this.fireNoiseSrc.stop();
+      } catch {}
+      this.fireNoiseSrc = null;
+      this.fireGain = null;
+    }
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
