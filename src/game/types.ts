@@ -269,8 +269,26 @@ export interface RoomSnapshot {
   bribe?: BribeState | null;
   fire?: CourtroomFireState | null;
   paparazzi?: PaparazziEventState | null;
+  boombox?: BoomboxState | null;
+  smokeBomb?: SmokeBombEventState | null;
   wallPictures?: string[];
   serverTime: number;
+}
+
+export interface SmokeBombEventState {
+  active: boolean;
+  startedAt: number;
+  detonateAtMs: number;
+  tripDurationMs: number;
+  judgeId: string;
+  judgeName: string;
+}
+
+export interface BoomboxState {
+  active: boolean;
+  startedAt: number;
+  judgeId: string;
+  judgeName: string;
 }
 
 export interface PaparazziEventState {
@@ -583,6 +601,9 @@ export type ClientMessage =
   | { type: 'bribe:cancel' }
   | { type: 'judge:returnBench' }
   | { type: 'judge:toggleMagnet'; targetId: string }
+  | { type: 'judge:toggleBoombox' }
+  | { type: 'judge:fart'; targetId: string }
+  | { type: 'judge:smokeBomb' }
   | { type: 'player:emote'; emote: EmoteKind }
   | { type: 'player:skin'; skin: PlayerSkin }
   | { type: 'player:reenter' }
@@ -615,6 +636,9 @@ export type ServerMessage =
   | { type: 'effect:lieDetector'; phase: 'scan' | 'truth' | 'lie'; x: number; y: number; z: number; targetName: string; rollId: number }
   | { type: 'effect:bribe'; targetId: string; targetName: string; judgeId: string; judgeName: string; amount: number; x: number; y: number; z: number }
   | { type: 'effect:magnet'; targetId: string; active: boolean; x: number; y: number; z: number }
+  | { type: 'effect:boombox'; boombox: BoomboxState | null }
+  | { type: 'effect:fart'; targetId: string; targetName: string; x: number; y: number; z: number; yaw: number }
+  | { type: 'effect:smokeBomb'; event: SmokeBombEventState }
   | { type: 'effect:clearBlood' }
   | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number; paparazzi?: boolean }
   | { type: 'effect:paparazziStart'; event: PaparazziEventState }

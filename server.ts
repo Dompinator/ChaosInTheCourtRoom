@@ -17,6 +17,26 @@ async function start() {
   const courtroomServer = new CourtroomServer();
   const picturesDir = path.resolve(process.cwd(), 'pictures');
 
+  // Serve root boomboxsong.mp3 directly from project root (or public/) so GitHub mp3 drops work immediately
+  app.get('/boomboxsong.mp3', (_req, res) => {
+    try {
+      const rootEntries = fs.readdirSync(process.cwd());
+      const rootMatch = rootEntries.find((f) => f.toLowerCase() === 'boomboxsong.mp3');
+      if (rootMatch) {
+        res.sendFile(path.resolve(process.cwd(), rootMatch));
+        return;
+      }
+      const publicPath = path.resolve(process.cwd(), 'public', 'boomboxsong.mp3');
+      if (fs.existsSync(publicPath)) {
+        res.sendFile(publicPath);
+        return;
+      }
+    } catch {
+      // fall through to 404
+    }
+    res.status(404).end();
+  });
+
   // Serve root pictures/ folder directly so adding/removing images takes effect immediately
   app.use('/pictures', express.static(picturesDir));
 

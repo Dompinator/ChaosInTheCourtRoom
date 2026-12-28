@@ -272,6 +272,19 @@ export default function App() {
           engine?.triggerMagnetEffect(msg.active);
           break;
         }
+        case 'effect:boombox': {
+          engine?.triggerBoombox(msg.boombox);
+          break;
+        }
+        case 'effect:fart': {
+          engine?.triggerHugeFart(msg.x, msg.y, msg.z, msg.yaw);
+          break;
+        }
+        case 'effect:smokeBomb': {
+          engine?.triggerSmokeBomb(msg.event);
+          setSnapshot((prev) => (prev ? { ...prev, smokeBomb: msg.event } : prev));
+          break;
+        }
         case 'effect:clearBlood': {
           engine?.clearBlood();
           break;
@@ -385,6 +398,13 @@ export default function App() {
           engineRef.current?.unlockPointer();
         },
         onGavelClick: () => {
+          const snap = snapshotRef.current;
+          const myId = playerIdRef.current;
+          if (!snap || !myId) return;
+          if (myId !== snap.judgeId) {
+            showTempError('Only the Judge can use the hammer.');
+            return;
+          }
           net.send({ type: 'judge:gavel', intensity: 'heavy' });
         },
         onBlueButtonClick: () => {
@@ -1551,6 +1571,8 @@ export default function App() {
             defendantId={snapshot.activeLawsuit?.defendantId ?? null}
             lieDetectorActive={Boolean(snapshot.lieDetector?.active)}
             bribeActive={Boolean(snapshot.bribe?.active)}
+            boomboxActive={Boolean(snapshot.boombox?.active)}
+            smokeBombActive={Boolean(snapshot.smokeBomb?.active)}
             onStartLieDetector={(targetId) => {
               send({ type: 'lieDetector:start', targetId });
             }}
@@ -1559,6 +1581,18 @@ export default function App() {
             }}
             onToggleMagnet={(targetId) => {
               send({ type: 'judge:toggleMagnet', targetId });
+            }}
+            onToggleBoombox={() => {
+              audioRef.current?.unlock();
+              send({ type: 'judge:toggleBoombox' });
+            }}
+            onFartPlayer={(targetId) => {
+              audioRef.current?.unlock();
+              send({ type: 'judge:fart', targetId });
+            }}
+            onSmokeBomb={() => {
+              audioRef.current?.unlock();
+              send({ type: 'judge:smokeBomb' });
             }}
             onReturnBench={() => {
               send({ type: 'judge:returnBench' });

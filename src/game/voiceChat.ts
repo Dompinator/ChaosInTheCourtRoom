@@ -8,6 +8,17 @@ interface PeerEntry {
   gain: GainNode | null;
   source: MediaStreamAudioSourceNode | null;
   audioEl: HTMLAudioElement | null;
+  dryGain: GainNode | null;
+  wetGain: GainNode | null;
+  pitchNodes: AudioNode[];
+  modSources: AudioBufferSourceNode[];
+}
+
+interface PitchShiftBuffers {
+  delayA: AudioBuffer;
+  delayB: AudioBuffer;
+  envA: AudioBuffer;
+  envB: AudioBuffer;
 }
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -34,6 +45,9 @@ export class VoiceChatManager {
   private localSpeaking = false;
   private lastVoiceEmit = 0;
   private soloMuted = false;
+  private octaveUpActive = false;
+  private pitchBuffers: PitchShiftBuffers | null = null;
+  private pitchBuffersCtx: AudioContext | null = null;
   public micError: string | null = null;
   public micActive = false;
   private onSpeakingChange: (speaking: boolean, level: number) => void;
@@ -145,6 +159,65 @@ export class VoiceChatManager {
     }
   }
 
+  public setOctaveUp(active: boolean): void {
+    if (this.octaveUpActive === active) return;
+    this.octaveUpActive = active;
+    const ctx = this.getAudioContext();
+    const now = ctx ? ctx.currentTime : 0;
+    for (const p of this.peers.values()) {
+      if (p.dryGain && p.wetGain) {
+        if (ctx) {
+          p.dryGain.gain.setTargetAtTime(active ? 0.0 : 1.0, now, 0.04);
+          p.wetGain.gain.setTargetAtTime(active ? 1.15 : 0.0, now, 0.04);
+        } else {
+          p.dryGain.gain.value = active ? 0.0 : 1.0;
+          p.wetGain.gain.value = active ? 1.15 : 0.0;
+        }
+      }
+      if (p.audioEl && !p.panner) {
+        try {
+          (p.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = !active;
+          p.audioEl.playbackRate = active ? 1.5 : 1.0;
+        } catch {
+          // Ignore if unsupported
+        }
+      }
+    }
+  }
+
+  private getOrCreatePitchBuffers(ctx: AudioContext): PitchShiftBuffers {
+    if (this.pitchBuffers && this.pitchBuffersCtx === ctx) {
+      return this.pitchBuffers;
+    }
+    const windowSec = 0.068;
+    const N = Math.max(128, Math.round(ctx.sampleRate * windowSec));
+    const delayA = ctx.createBuffer(1, N, ctx.sampleRate);
+    const delayB = ctx.createBuffer(1, N, ctx.sampleRate);
+    const envA = ctx.createBuffer(1, N, ctx.sampleRate);
+    const envB = ctx.createBuffer(1, N, ctx.sampleRate);
+
+    const dAData = delayA.getChannelData(0);
+    const dBData = delayB.getChannelData(0);
+    const eAData = envA.getChannelData(0);
+    const eBData = envB.getChannelData(0);
+
+    // For +1 octave (2.0x pitch), d(delay)/dt = -1.0 -> delay sweeps downward over windowSec
+    for (let i = 0; i < N; i++) {
+      const pA = i / N;
+      const pB = (pA + 0.5) % 1.0;
+      dAData[i] = 0.002 + windowSec * (1 - pA);
+      dBData[i] = 0.002 + windowSec * (1 - pB);
+      const sA = Math.sin(Math.PI * pA);
+      const sB = Math.sin(Math.PI * pB);
+      eAData[i] = sA * sA;
+      eBData[i] = sB * sB;
+    }
+
+    this.pitchBuffers = { delayA, delayB, envA, envB };
+    this.pitchBuffersCtx = ctx;
+    return this.pitchBuffers;
+  }
+
   private applyMicEnabledState(): void {
     // Keep every audio track continuously live 24/7 unless muted for solo mode
     if (this.localStream) {
@@ -157,7 +230,17 @@ export class VoiceChatManager {
   public async connectToPeer(peerId: string, createOffer: boolean): Promise<void> {
     if (this.peers.has(peerId)) return;
     const pc = new RTCPeerConnection(RTC_CONFIG);
-    const entry: PeerEntry = { pc, panner: null, gain: null, source: null, audioEl: null };
+    const entry: PeerEntry = {
+      pc,
+      panner: null,
+      gain: null,
+      source: null,
+      audioEl: null,
+      dryGain: null,
+      wetGain: null,
+      pitchNodes: [],
+      modSources: [],
+    };
     this.peers.set(peerId, entry);
 
     if (this.localStream) {
@@ -217,13 +300,69 @@ export class VoiceChatManager {
         const gain = ctx.createGain();
         gain.gain.value = this.soloMuted ? 0 : this.voiceVolume;
 
-        source.connect(panner);
+        // Dry path + real-time +1 octave dual-tap delay pitch-shifter wet path
+        const dryGain = ctx.createGain();
+        dryGain.gain.value = this.octaveUpActive ? 0.0 : 1.0;
+        const wetGain = ctx.createGain();
+        wetGain.gain.value = this.octaveUpActive ? 1.15 : 0.0;
+
+        const bufs = this.getOrCreatePitchBuffers(ctx);
+        const delayA = ctx.createDelay(0.25);
+        const delayB = ctx.createDelay(0.25);
+        delayA.delayTime.value = 0;
+        delayB.delayTime.value = 0;
+
+        const envGainA = ctx.createGain();
+        const envGainB = ctx.createGain();
+        envGainA.gain.value = 0;
+        envGainB.gain.value = 0;
+
+        const modDelayA = ctx.createBufferSource();
+        modDelayA.buffer = bufs.delayA;
+        modDelayA.loop = true;
+        const modDelayB = ctx.createBufferSource();
+        modDelayB.buffer = bufs.delayB;
+        modDelayB.loop = true;
+        const modEnvA = ctx.createBufferSource();
+        modEnvA.buffer = bufs.envA;
+        modEnvA.loop = true;
+        const modEnvB = ctx.createBufferSource();
+        modEnvB.buffer = bufs.envB;
+        modEnvB.loop = true;
+
+        modDelayA.connect(delayA.delayTime);
+        modDelayB.connect(delayB.delayTime);
+        modEnvA.connect(envGainA.gain);
+        modEnvB.connect(envGainB.gain);
+
+        const tNow = ctx.currentTime;
+        modDelayA.start(tNow);
+        modDelayB.start(tNow);
+        modEnvA.start(tNow);
+        modEnvB.start(tNow);
+
+        source.connect(dryGain);
+        dryGain.connect(panner);
+
+        source.connect(delayA);
+        delayA.connect(envGainA);
+        envGainA.connect(wetGain);
+
+        source.connect(delayB);
+        delayB.connect(envGainB);
+        envGainB.connect(wetGain);
+
+        wetGain.connect(panner);
         panner.connect(gain);
         gain.connect(ctx.destination);
 
         entry.source = source;
         entry.panner = panner;
         entry.gain = gain;
+        entry.dryGain = dryGain;
+        entry.wetGain = wetGain;
+        entry.pitchNodes = [dryGain, wetGain, delayA, delayB, envGainA, envGainB];
+        entry.modSources = [modDelayA, modDelayB, modEnvA, modEnvB];
         return;
       } catch {
         // Fallback to direct audio element
@@ -274,6 +413,21 @@ export class VoiceChatManager {
     const entry = this.peers.get(peerId);
     if (!entry) return;
     try {
+      for (const mod of entry.modSources) {
+        try {
+          mod.stop();
+          mod.disconnect();
+        } catch {
+          // Ignore
+        }
+      }
+      for (const n of entry.pitchNodes) {
+        try {
+          n.disconnect();
+        } catch {
+          // Ignore
+        }
+      }
       entry.source?.disconnect();
       entry.panner?.disconnect();
       entry.gain?.disconnect();

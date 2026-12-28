@@ -24,6 +24,10 @@ export interface CourtroomBuildResult {
   wallPictureSlots: WallPictureSlot[];
   doorLeftPivot: THREE.Group;
   doorRightPivot: THREE.Group;
+  boomboxGroup: THREE.Group;
+  boomboxWoofers: THREE.Mesh[];
+  boomboxEqBars: THREE.Mesh[];
+  boomboxLight: THREE.PointLight;
   disposables: Array<{ dispose: () => void }>;
 }
 
@@ -691,6 +695,87 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     scalesGroup.add(pan);
   }
 
+  // Retro 1980s BoomBoxBlast unit sitting on Judge's bench desk (shown when BoomBoxBlast is active)
+  const boomboxGroup = new THREE.Group();
+  boomboxGroup.position.set(-0.98, 1.085, 0.12);
+  boomboxGroup.rotation.y = 0.16;
+  boomboxGroup.visible = false;
+  benchGroup.add(boomboxGroup);
+
+  const chromeMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xd9e0e8,
+      metalness: 0.88,
+      roughness: 0.18,
+      envMapIntensity: 1.3,
+    })
+  );
+  const cassetteGlassMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      emissive: 0x1e293b,
+      emissiveIntensity: 0.45,
+      roughness: 0.16,
+      metalness: 0.25,
+    })
+  );
+  const speakerConeMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x151518,
+      roughness: 0.65,
+      metalness: 0.12,
+    })
+  );
+
+  // Main chassis & chrome carrying handle
+  addBox(0.68, 0.34, 0.22, 0, 0.17, 0, darkMetalMat, true, true, boomboxGroup);
+  addBox(0.7, 0.03, 0.235, 0, 0.015, 0, chromeMat, false, true, boomboxGroup);
+  addBox(0.7, 0.03, 0.235, 0, 0.34, 0, chromeMat, false, true, boomboxGroup);
+  addBox(0.035, 0.085, 0.04, -0.22, 0.39, 0, chromeMat, false, false, boomboxGroup);
+  addBox(0.035, 0.085, 0.04, 0.22, 0.39, 0, chromeMat, false, false, boomboxGroup);
+  addBox(0.48, 0.035, 0.045, 0, 0.435, 0, chromeMat, false, false, boomboxGroup);
+
+  // Dual front sub-woofers + chrome bezels (animated with beat!)
+  const boomboxWoofers: THREE.Mesh[] = [];
+  for (const sx of [-0.21, 0.21]) {
+    const bezel = new THREE.Mesh(track(new THREE.TorusGeometry(0.115, 0.014, 10, 28)), chromeMat);
+    bezel.position.set(sx, 0.17, 0.115);
+    boomboxGroup.add(bezel);
+
+    const woofer = new THREE.Mesh(track(new THREE.CylinderGeometry(0.085, 0.11, 0.04, 24)), speakerConeMat);
+    woofer.rotation.x = Math.PI / 2;
+    woofer.position.set(sx, 0.17, 0.108);
+    boomboxGroup.add(woofer);
+
+    const dustCap = new THREE.Mesh(track(new THREE.SphereGeometry(0.034, 14, 12)), brassMat);
+    dustCap.scale.set(1, 1, 0.55);
+    dustCap.position.set(0, 0.016, 0);
+    woofer.add(dustCap);
+    boomboxWoofers.push(woofer);
+  }
+
+  // Center cassette bay & 7 glowing EQ bars
+  addBox(0.16, 0.15, 0.025, 0, 0.13, 0.108, cassetteGlassMat, false, false, boomboxGroup);
+  const boomboxEqBars: THREE.Mesh[] = [];
+  const eqColors = [0x22d3ee, 0x4ade80, 0xfacc15, 0xf97316, 0xef4444, 0xec4899, 0xa855f7];
+  for (let b = 0; b < eqColors.length; b++) {
+    const eqMat = track(
+      new THREE.MeshBasicMaterial({
+        color: eqColors[b],
+      })
+    );
+    const barGeo = track(new THREE.BoxGeometry(0.018, 0.075, 0.018));
+    barGeo.translate(0, 0.0375, 0);
+    const bar = new THREE.Mesh(barGeo, eqMat);
+    bar.position.set(-0.054 + b * 0.018, 0.23, 0.115);
+    boomboxGroup.add(bar);
+    boomboxEqBars.push(bar);
+  }
+
+  const boomboxLight = new THREE.PointLight(0xff6b2b, 0, 9.5, 1.4);
+  boomboxLight.position.set(0, 0.45, 0.35);
+  boomboxGroup.add(boomboxLight);
+
   // Elevated Judge Throne riser platform so the Judge towers over the bench with a clear full-room view
   addBox(1.55, 0.43, 1.45, 0, 0.665, -7.7, walnutDarkMat, true, true);
   addBox(1.62, 0.04, 1.52, 0, 0.88, -7.7, brassMat, false, true);
@@ -846,6 +931,10 @@ export function buildCourtroom(textures: CourtroomTextureSet): CourtroomBuildRes
     wallPictureSlots,
     doorLeftPivot,
     doorRightPivot,
+    boomboxGroup,
+    boomboxWoofers,
+    boomboxEqBars,
+    boomboxLight,
     disposables,
   };
 }

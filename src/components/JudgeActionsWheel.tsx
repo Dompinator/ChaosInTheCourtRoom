@@ -10,9 +10,14 @@ interface JudgeActionsWheelProps {
   defendantId: string | null;
   lieDetectorActive: boolean;
   bribeActive: boolean;
+  boomboxActive: boolean;
+  smokeBombActive: boolean;
   onStartLieDetector: (targetId: string) => void;
   onStartBribe: (targetId: string) => void;
   onToggleMagnet: (targetId: string) => void;
+  onToggleBoombox: () => void;
+  onFartPlayer: (targetId: string) => void;
+  onSmokeBomb: () => void;
   onReturnBench: () => void;
   onClose: () => void;
 }
@@ -29,13 +34,18 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
   defendantId,
   lieDetectorActive,
   bribeActive,
+  boomboxActive,
+  smokeBombActive,
   onStartLieDetector,
   onStartBribe,
   onToggleMagnet,
+  onToggleBoombox,
+  onFartPlayer,
+  onSmokeBomb,
   onReturnBench,
   onClose,
 }) => {
-  const [step, setStep] = useState<'actions' | 'pick_lie' | 'pick_bribe' | 'pick_magnet'>('actions');
+  const [step, setStep] = useState<'actions' | 'pick_lie' | 'pick_bribe' | 'pick_magnet' | 'pick_fart'>('actions');
 
   useEffect(() => {
     if (open) {
@@ -84,8 +94,8 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
       }}
     >
       {clickedPlayer ? (
-        /* Free-mouse clicked player wheel: Lie Detector + Bribe + Ceiling Magnet */
-        <div className="relative w-[370px] h-[350px] select-none flex items-center justify-center">
+        /* Free-mouse clicked player wheel: Lie Detector, Bribe, BoomBoxBlast, Huge Fart, Ceiling Magnet, Smoke Bomb */
+        <div className="relative w-[min(450px,96vw)] h-[410px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -97,7 +107,7 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="relative z-10 w-[104px] h-[104px] rounded-full border flex flex-col items-center justify-center text-center px-2 cursor-pointer hover:scale-105 transition-transform"
+            className="relative z-10 w-[86px] h-[86px] sm:w-[98px] sm:h-[98px] rounded-full border flex flex-col items-center justify-center text-center px-2 cursor-pointer hover:scale-105 transition-transform"
             style={{
               background: 'rgba(22, 16, 14, 0.98)',
               borderColor: 'rgba(217, 179, 108, 0.55)',
@@ -106,7 +116,7 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-amber-200/75">
               Target
             </span>
-            <span className="text-xs font-extrabold text-white truncate max-w-[88px] mt-0.5">
+            <span className="text-xs font-extrabold text-white truncate max-w-[80px] mt-0.5">
               {clickedPlayer.name}
             </span>
             <span className="text-[9px] text-amber-100/50 mt-1">
@@ -121,32 +131,70 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
               onStartLieDetector(clickedPlayer.id);
               onClose();
             }}
-            className="absolute top-6 left-4 w-[144px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-3 left-3 sm:left-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-2xl leading-none">📈</span>
+            <span className="text-lg leading-none">📈</span>
             <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
               Lie Detector
             </span>
             <span className="text-[10px] text-sky-200/80">TP &amp; Test</span>
           </button>
 
-          {/* Top Right: Bribe (next to Lie Detector) */}
+          {/* Top Right: Bribe */}
           <button
             type="button"
             onClick={() => {
               onStartBribe(clickedPlayer.id);
               onClose();
             }}
-            className="absolute top-6 right-4 w-[144px] h-[90px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-3 right-3 sm:right-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-2xl leading-none">💰</span>
+            <span className="text-lg leading-none">💰</span>
             <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
               Bribe
             </span>
             <span className="text-[10px] text-emerald-200/80">Walk &amp; Collect</span>
           </button>
 
-          {/* Bottom: Ceiling Magnet (Lawyers & Witnesses only) */}
+          {/* Mid Left: BoomBoxBlast */}
+          <button
+            type="button"
+            onClick={() => {
+              onToggleBoombox();
+              onClose();
+            }}
+            className={`absolute top-[167px] left-1 sm:left-2 w-[106px] sm:w-[134px] h-[76px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+              boomboxActive
+                ? 'border-rose-400 bg-[#421220] hover:bg-[#59182b]'
+                : 'border-orange-400 bg-[#361b0b] hover:bg-[#4d2710]'
+            }`}
+          >
+            <span className="text-lg leading-none">📻</span>
+            <span className="text-[10px] sm:text-[11px] font-extrabold tracking-wide text-white text-center px-1">
+              {boomboxActive ? 'Stop BoomBox' : 'BoomBoxBlast'}
+            </span>
+            <span className="text-[9px] text-orange-200/80">
+              {boomboxActive ? 'Turn off' : 'Bass shake!'}
+            </span>
+          </button>
+
+          {/* Mid Right: Huge Fart */}
+          <button
+            type="button"
+            onClick={() => {
+              onFartPlayer(clickedPlayer.id);
+              onClose();
+            }}
+            className="absolute top-[167px] right-1 sm:right-2 w-[106px] sm:w-[134px] h-[76px] rounded-2xl border-2 border-lime-400 bg-[#1c2e0a] hover:bg-[#2a450f] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-lg leading-none">💨</span>
+            <span className="text-[11px] sm:text-xs font-extrabold tracking-wide text-white text-center px-1">
+              Huge Fart
+            </span>
+            <span className="text-[9px] text-lime-200/80">Shake hall!</span>
+          </button>
+
+          {/* Bottom Left: Ceiling Magnet (Lawyers & Witnesses only) */}
           {clickedEligibleForMagnet ? (
             <button
               type="button"
@@ -154,29 +202,51 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                 onToggleMagnet(clickedPlayer.id);
                 onClose();
               }}
-              className={`absolute bottom-4 left-1/2 -translate-x-1/2 w-[160px] h-[88px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+              className={`absolute bottom-3 left-3 sm:left-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
                 clickedPlayer.magnetSuspended
                   ? 'border-emerald-400 bg-[#0d3324] hover:bg-[#144b35]'
                   : 'border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757]'
               }`}
             >
-              <span className="text-2xl leading-none">🧲</span>
-              <span className="text-xs font-extrabold tracking-wide text-white text-center px-2">
+              <span className="text-lg leading-none">🧲</span>
+              <span className="text-[11px] font-extrabold tracking-wide text-white text-center px-1">
                 {clickedPlayer.magnetSuspended ? 'Release Magnet' : 'Ceiling Magnet'}
               </span>
-              <span className="text-[10px] text-white/75">
-                {clickedPlayer.magnetSuspended ? 'Drop back to seat' : 'Float near ceiling!'}
+              <span className="text-[9px] text-white/75">
+                {clickedPlayer.magnetSuspended ? 'Drop to seat' : 'Float up!'}
               </span>
             </button>
           ) : (
-            <div className="absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-xl border border-white/15 bg-black/60 text-[10px] text-amber-100/65 whitespace-nowrap">
-              🧲 Magnet: Lawyers &amp; Witnesses only
+            <div className="absolute bottom-4 left-3 sm:left-4 w-[124px] sm:w-[138px] h-[72px] rounded-2xl border border-white/15 bg-black/55 flex flex-col items-center justify-center text-center px-2">
+              <span className="text-base leading-none opacity-60">🧲</span>
+              <span className="text-[9px] text-amber-100/60 mt-1 leading-tight">
+                Lawyers &amp; Witnesses only
+              </span>
             </div>
           )}
+
+          {/* Bottom Right: Smoke Bomb */}
+          <button
+            type="button"
+            disabled={smokeBombActive}
+            onClick={() => {
+              onSmokeBomb();
+              onClose();
+            }}
+            className="absolute bottom-3 right-3 sm:right-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-purple-400 bg-[#290f3f] hover:bg-[#3b165b] disabled:opacity-50 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-lg leading-none">💣</span>
+            <span className="text-[11px] font-extrabold tracking-wide text-white text-center px-1">
+              Smoke Bomb
+            </span>
+            <span className="text-[9px] text-purple-200/85">
+              {smokeBombActive ? 'Tripping...' : 'Weird 1m trip!'}
+            </span>
+          </button>
         </div>
       ) : step === 'actions' ? (
         /* Q Actions Wheel for Judge */
-        <div className="relative w-[370px] h-[360px] select-none flex items-center justify-center">
+        <div className="relative w-[min(450px,96vw)] h-[410px] select-none flex items-center justify-center">
           <div
             className="absolute inset-0 rounded-full border-2 shadow-2xl"
             style={{
@@ -189,7 +259,7 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="relative z-10 w-[104px] h-[104px] rounded-full border flex flex-col items-center justify-center cursor-pointer hover:scale-105 transition-transform"
+            className="relative z-10 w-[86px] h-[86px] sm:w-[98px] sm:h-[98px] rounded-full border flex flex-col items-center justify-center cursor-pointer hover:scale-105 transition-transform"
             style={{
               background: 'rgba(22, 16, 14, 0.98)',
               borderColor: 'rgba(217, 179, 108, 0.55)',
@@ -206,41 +276,96 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             type="button"
             disabled={nonJudgePlayers.length === 0}
             onClick={() => setStep('pick_lie')}
-            className="absolute top-6 left-4 w-[144px] h-[90px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-3 left-3 sm:left-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-sky-400 bg-[#0d2236] hover:bg-[#133350] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-2xl leading-none">📈</span>
-            <span className="text-xs font-extrabold tracking-wide text-white">
+            <span className="text-lg leading-none">📈</span>
+            <span className="text-[11px] sm:text-xs font-extrabold tracking-wide text-white">
               LIE DETECTOR
             </span>
             <span className="text-[10px] text-sky-200/80">Choose suspect</span>
           </button>
 
-          {/* Top Right: Bribe (next to Lie Detector) */}
+          {/* Top Right: Bribe */}
           <button
             type="button"
             disabled={nonJudgePlayers.length === 0}
             onClick={() => setStep('pick_bribe')}
-            className="absolute top-6 right-4 w-[144px] h-[90px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute top-3 right-3 sm:right-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-emerald-400 bg-[#0f2e1e] hover:bg-[#16442c] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-2xl leading-none">💰</span>
+            <span className="text-lg leading-none">💰</span>
             <span className="text-xs font-extrabold tracking-wide text-white">
               BRIBE
             </span>
             <span className="text-[10px] text-emerald-200/80">Walk &amp; collect</span>
           </button>
 
-          {/* Bottom: Ceiling Magnet */}
+          {/* Mid Left: BoomBoxBlast */}
+          <button
+            type="button"
+            onClick={() => {
+              onToggleBoombox();
+              onClose();
+            }}
+            className={`absolute top-[167px] left-1 sm:left-2 w-[106px] sm:w-[134px] h-[76px] rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95 ${
+              boomboxActive
+                ? 'border-rose-400 bg-[#421220] hover:bg-[#59182b]'
+                : 'border-orange-400 bg-[#361b0b] hover:bg-[#4d2710]'
+            }`}
+          >
+            <span className="text-lg leading-none">📻</span>
+            <span className="text-[10px] sm:text-[11px] font-extrabold tracking-wide text-white text-center px-1">
+              {boomboxActive ? 'STOP BOOMBOX' : 'BOOMBOX BLAST'}
+            </span>
+            <span className="text-[9px] text-orange-200/80">
+              {boomboxActive ? 'Turn off' : 'Shake to beat!'}
+            </span>
+          </button>
+
+          {/* Mid Right: Huge Fart */}
+          <button
+            type="button"
+            disabled={nonJudgePlayers.length === 0}
+            onClick={() => setStep('pick_fart')}
+            className="absolute top-[167px] right-1 sm:right-2 w-[106px] sm:w-[134px] h-[76px] rounded-2xl border-2 border-lime-400 bg-[#1c2e0a] hover:bg-[#2a450f] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-lg leading-none">💨</span>
+            <span className="text-[11px] sm:text-xs font-extrabold tracking-wide text-white">
+              HUGE FART
+            </span>
+            <span className="text-[9px] text-lime-200/80">Select player!</span>
+          </button>
+
+          {/* Bottom Left: Ceiling Magnet */}
           <button
             type="button"
             onClick={() => setStep('pick_magnet')}
-            className="absolute bottom-5 left-1/2 -translate-x-1/2 w-[166px] h-[82px] rounded-2xl border-2 border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+            className="absolute bottom-3 left-3 sm:left-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-fuchsia-400 bg-[#2e103b] hover:bg-[#431757] flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
           >
-            <span className="text-xl leading-none">🧲</span>
-            <span className="text-xs font-extrabold tracking-wide text-white">
+            <span className="text-lg leading-none">🧲</span>
+            <span className="text-[11px] font-extrabold tracking-wide text-white text-center px-1">
               CEILING MAGNET
             </span>
-            <span className="text-[10px] text-fuchsia-200/85">
-              {floatingCount > 0 ? `${floatingCount} floating — release!` : 'Lawyers & Witnesses'}
+            <span className="text-[9px] text-fuchsia-200/85">
+              {floatingCount > 0 ? `${floatingCount} floating!` : 'Lawyers & Wit.'}
+            </span>
+          </button>
+
+          {/* Bottom Right: Smoke Bomb */}
+          <button
+            type="button"
+            disabled={smokeBombActive}
+            onClick={() => {
+              onSmokeBomb();
+              onClose();
+            }}
+            className="absolute bottom-3 right-3 sm:right-4 w-[124px] sm:w-[138px] h-[76px] rounded-2xl border-2 border-purple-400 bg-[#290f3f] hover:bg-[#3b165b] disabled:opacity-50 flex flex-col items-center justify-center gap-0.5 shadow-xl cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <span className="text-lg leading-none">💣</span>
+            <span className="text-[11px] font-extrabold tracking-wide text-white text-center px-1">
+              SMOKE BOMB
+            </span>
+            <span className="text-[9px] text-purple-200/85">
+              {smokeBombActive ? 'Active 1m trip' : 'Gremlin trip!'}
             </span>
           </button>
 
@@ -257,15 +382,23 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
             </button>
           )}
         </div>
-      ) : step === 'pick_lie' || step === 'pick_bribe' ? (
-        /* Step 2A / 2C: Lie Detector or Bribe Player Picker */
+      ) : step === 'pick_lie' || step === 'pick_bribe' || step === 'pick_fart' ? (
+        /* Player Picker for Lie Detector / Bribe / Huge Fart */
         <div
           className={`w-full max-w-md rounded-2xl border-2 p-6 text-center shadow-2xl space-y-4 select-none ${
-            step === 'pick_bribe' ? 'border-emerald-400/55' : 'border-sky-400/55'
+            step === 'pick_bribe'
+              ? 'border-emerald-400/55'
+              : step === 'pick_fart'
+              ? 'border-lime-400/55'
+              : 'border-sky-400/55'
           }`}
           style={{
             backgroundColor:
-              step === 'pick_bribe' ? 'rgba(14, 26, 20, 0.97)' : 'rgba(18, 22, 28, 0.97)',
+              step === 'pick_bribe'
+                ? 'rgba(14, 26, 20, 0.97)'
+                : step === 'pick_fart'
+                ? 'rgba(20, 28, 12, 0.97)'
+                : 'rgba(18, 22, 28, 0.97)',
           }}
         >
           <div className="flex items-center justify-between">
@@ -273,17 +406,29 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
               type="button"
               onClick={() => setStep('actions')}
               className={`text-xs hover:text-white cursor-pointer ${
-                step === 'pick_bribe' ? 'text-emerald-300' : 'text-sky-300'
+                step === 'pick_bribe'
+                  ? 'text-emerald-300'
+                  : step === 'pick_fart'
+                  ? 'text-lime-300'
+                  : 'text-sky-300'
               }`}
             >
               ← Back
             </button>
             <span
               className={`text-[11px] font-bold uppercase tracking-[0.18em] ${
-                step === 'pick_bribe' ? 'text-emerald-300' : 'text-sky-300'
+                step === 'pick_bribe'
+                  ? 'text-emerald-300'
+                  : step === 'pick_fart'
+                  ? 'text-lime-300'
+                  : 'text-sky-300'
               }`}
             >
-              {step === 'pick_bribe' ? 'Bribe Target' : 'Lie Detector Target'}
+              {step === 'pick_bribe'
+                ? 'Bribe Target'
+                : step === 'pick_fart'
+                ? 'Huge Fart Target'
+                : 'Lie Detector Target'}
             </span>
             <button
               type="button"
@@ -295,7 +440,11 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
           </div>
 
           <div className="font-display text-2xl font-bold text-white">
-            {step === 'pick_bribe' ? '💰 Walk Up & Bribe Who?' : 'Who Takes the Lie Detector?'}
+            {step === 'pick_bribe'
+              ? '💰 Walk Up & Bribe Who?'
+              : step === 'pick_fart'
+              ? '💨 Who Rips a Huge Fart?'
+              : 'Who Takes the Lie Detector?'}
           </div>
 
           {nonJudgePlayers.length === 0 ? (
@@ -309,19 +458,26 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                     type="button"
                     onClick={() => {
                       if (step === 'pick_bribe') onStartBribe(p.id);
+                      else if (step === 'pick_fart') onFartPlayer(p.id);
                       else onStartLieDetector(p.id);
                       onClose();
                     }}
                     className={`rounded-xl border-2 text-white font-extrabold text-sm py-4 px-3 shadow-lg cursor-pointer transition-transform hover:scale-[1.03] active:scale-95 ${
                       step === 'pick_bribe'
                         ? 'bg-[#103824] hover:bg-[#175034] border-emerald-400'
+                        : step === 'pick_fart'
+                        ? 'bg-[#253b10] hover:bg-[#355616] border-lime-400'
                         : 'bg-[#0e2a45] hover:bg-[#163f66] border-sky-400'
                     }`}
                   >
                     <div className="truncate">{p.name}</div>
                     <div
                       className={`text-[10px] font-normal mt-1 ${
-                        step === 'pick_bribe' ? 'text-emerald-200/80' : 'text-sky-200/80'
+                        step === 'pick_bribe'
+                          ? 'text-emerald-200/80'
+                          : step === 'pick_fart'
+                          ? 'text-lime-200/80'
+                          : 'text-sky-200/80'
                       }`}
                     >
                       {ROLE_LABELS[p.role]}
@@ -342,11 +498,16 @@ export const JudgeActionsWheel: React.FC<JudgeActionsWheelProps> = ({
                         type="button"
                         onClick={() => {
                           if (step === 'pick_bribe') onStartBribe(p.id);
+                          else if (step === 'pick_fart') onFartPlayer(p.id);
                           else onStartLieDetector(p.id);
                           onClose();
                         }}
                         className={`rounded-lg bg-white/8 border border-white/20 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer ${
-                          step === 'pick_bribe' ? 'hover:bg-emerald-500/25' : 'hover:bg-sky-500/25'
+                          step === 'pick_bribe'
+                            ? 'hover:bg-emerald-500/25'
+                            : step === 'pick_fart'
+                            ? 'hover:bg-lime-500/25'
+                            : 'hover:bg-sky-500/25'
                         }`}
                       >
                         {p.name}

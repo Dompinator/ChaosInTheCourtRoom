@@ -8,6 +8,7 @@ import {
   computeBribeSpot,
   computeLieDetectorPlacement,
   resolveRolePlacement,
+  type BoomboxState,
   type BribeState,
   type ChatFeedItem,
   type ClientMessage,
@@ -25,6 +26,7 @@ import {
   type PlayerState,
   type RoomSnapshot,
   type ServerMessage,
+  type SmokeBombEventState,
   type VerdictRecord,
   type WitnessSide,
 } from '../src/game/types.ts';
@@ -75,6 +77,8 @@ interface RoomState {
   bribe: BribeState | null;
   fire: CourtroomFireState | null;
   paparazzi: PaparazziEventState | null;
+  boombox: BoomboxState | null;
+  smokeBomb: SmokeBombEventState | null;
   judgeWalkGoal: {
     judgeId: string;
     startX: number;
@@ -337,6 +341,8 @@ export class CourtroomServer {
       bribe: null,
       fire: null,
       paparazzi: null,
+      boombox: null,
+      smokeBomb: null,
       judgeWalkGoal: null,
       wallPictures: pickRandomWallPicturesFromDisk(3),
     };
@@ -492,6 +498,8 @@ export class CourtroomServer {
         room.bribe = null;
         room.fire = null;
         room.paparazzi = null;
+        room.boombox = null;
+        room.smokeBomb = null;
         room.judgeWalkGoal = null;
         room.judgeId = null;
 
@@ -1076,6 +1084,10 @@ export class CourtroomServer {
       }
 
       case 'judge:gavel': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can use the hammer!' });
+          return;
+        }
         this.broadcast(room, {
           type: 'effect:gavel',
           judgeId: player.id,
@@ -1924,6 +1936,92 @@ export class CourtroomServer {
         return;
       }
 
+      case 'judge:toggleBoombox': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can blast the BoomBox!' });
+          return;
+        }
+        const nextActive = !room.boombox?.active;
+        room.boombox = nextActive
+          ? {
+              active: true,
+              startedAt: Date.now(),
+              judgeId: player.id,
+              judgeName: player.name,
+            }
+          : null;
+        this.broadcast(room, { type: 'effect:boombox', boombox: room.boombox });
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: nextActive
+            ? '📻 Blasted the BOOMBOX on the Judge bench at MAX VOLUME!!'
+            : '📻 Turned off the Judge bench Boombox.',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot(room);
+        return;
+      }
+
+      case 'judge:fart': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can trigger Huge Fart!' });
+          return;
+        }
+        const target = room.players.get(msg.targetId);
+        if (!target || target.id === room.judgeId) return;
+        target.lastSpeechText = '💨 *PRRRT!!*';
+        target.lastSpeechUntil = Date.now() + 2600;
+        this.broadcast(room, { type: 'player:updated', player: target });
+        this.broadcast(room, {
+          type: 'effect:fart',
+          targetId: target.id,
+          targetName: target.name,
+          x: target.x,
+          y: target.y,
+          z: target.z,
+          yaw: target.yaw,
+        });
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: `💨 ${target.name} just ripped a BUILDING-SHAKING FART!!`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      case 'judge:smokeBomb': {
+        if (player.id !== room.judgeId) {
+          this.send(client, { type: 'error', message: 'Only the Judge can summon the Smoke Bomb Guy!' });
+          return;
+        }
+        const event: SmokeBombEventState = {
+          active: true,
+          startedAt: Date.now(),
+          detonateAtMs: 1800,
+          tripDurationMs: 60000,
+          judgeId: player.id,
+          judgeName: player.name,
+        };
+        room.smokeBomb = event;
+        this.broadcast(room, { type: 'effect:smokeBomb', event });
+        this.pushFeed(room, {
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: '💨🤪 A chaotic stranger BURST THROUGH the doors, threw a MYSTERY SMOKE BOMB, went "heheheh", and bolted out! (60s Fever Trip!)',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot(room);
+        return;
+      }
+
       case 'player:emote': {
         if (player.eliminatedUntil > Date.now()) return;
         const valid = msg.emote === 'cry' || msg.emote === 'laugh' || msg.emote === 'uwu' ? msg.emote : 'laugh';
@@ -2421,6 +2519,8 @@ export class CourtroomServer {
       bribe: room.bribe,
       fire: room.fire,
       paparazzi: room.paparazzi,
+      boombox: room.boombox,
+      smokeBomb: room.smokeBomb,
       wallPictures: room.wallPictures,
       serverTime: Date.now(),
     };
@@ -2475,6 +2575,17 @@ export class CourtroomServer {
           room.fire.fadeDurationMs;
         if (now >= fireEnd) {
           room.fire = null;
+          this.broadcastSnapshot(room);
+        }
+      }
+
+      if (room.smokeBomb) {
+        const smokeEnd =
+          room.smokeBomb.startedAt +
+          room.smokeBomb.detonateAtMs +
+          room.smokeBomb.tripDurationMs;
+        if (now >= smokeEnd) {
+          room.smokeBomb = null;
           this.broadcastSnapshot(room);
         }
       }

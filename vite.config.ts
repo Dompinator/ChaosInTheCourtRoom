@@ -68,6 +68,14 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Also copy root boomboxsong.mp3 (case-insensitive) into dist/boomboxsong.mp3 for GitHub Pages
+          if (fs.existsSync(distDir)) {
+            const rootEntries = fs.readdirSync(__dirname);
+            const match = rootEntries.find((f) => f.toLowerCase() === 'boomboxsong.mp3');
+            if (match) {
+              fs.copyFileSync(path.join(__dirname, match), path.join(distDir, 'boomboxsong.mp3'));
+            }
+          }
         },
       },
     ],

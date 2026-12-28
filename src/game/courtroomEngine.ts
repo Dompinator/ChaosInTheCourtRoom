@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { CourtroomAudio } from './audioEngine';
 import { animateCharacterRig, createCharacterRig, syncCharacterAppearance, type CharacterRig } from './characterFactory';
 import { buildCourtroom, type CourtroomBuildResult } from './courtroomBuilder';
@@ -7,8 +11,10 @@ import { CourtroomEffects } from './effectsManager';
 import { createCourtroomTextures, type CourtroomTextureSet } from './proceduralTextures';
 import { createLieDetectorVisual, type LieDetectorVisual } from './lieDetectorVisual';
 import { PaparazziEventController } from './paparazziEvent';
+import { SmokeBombEventController } from './smokeBombEvent';
 import { buildPropMesh } from './propFactory';
 import type {
+  BoomboxState,
   ClientMessage,
   EmoteKind,
   LieDetectorState,
@@ -17,10 +23,74 @@ import type {
   PlayerState,
   RoomSnapshot,
   CourtroomFireState,
+  SmokeBombEventState,
 } from './types';
 import { COURTROOM_BOUNDS } from './types';
 import type { VoiceChatManager } from './voiceChat';
 import { getBundledWallPictures, pickRandomWallPictures, resolveWallPictureUrl } from './wallPictures';
+
+const FeverTripShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    time: { value: 0 },
+    intensity: { value: 0 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float time;
+    uniform float intensity;
+    varying vec2 vUv;
+
+    vec3 hueRotate(vec3 col, float angle) {
+      vec3 k = vec3(0.57735026919);
+      float cosA = cos(angle);
+      return col * cosA + cross(k, col) * sin(angle) + k * dot(k, col) * (1.0 - cosA);
+    }
+
+    void main() {
+      if (intensity <= 0.001) {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+        return;
+      }
+
+      vec2 centered = vUv - 0.5;
+      float r = length(centered);
+
+      // Goofy rubbery barrel/pincushion breathing + liquid sine ripple
+      float fish = 1.0 + sin(time * 2.2) * 0.22 * intensity * (r * r);
+      vec2 waveUv = centered * fish + 0.5;
+      waveUv.x += sin(waveUv.y * 11.0 + time * 3.8) * 0.022 * intensity;
+      waveUv.y += cos(waveUv.x * 9.0 - time * 3.2) * 0.020 * intensity;
+      waveUv = clamp(waveUv, vec2(0.002), vec2(0.998));
+
+      // Chromatic aberration RGB split
+      vec2 chromaShift = normalize(centered + vec2(0.0001)) * (0.011 * intensity * (0.35 + r));
+      float red = texture2D(tDiffuse, clamp(waveUv + chromaShift, vec2(0.002), vec2(0.998))).r;
+      float green = texture2D(tDiffuse, waveUv).g;
+      float blue = texture2D(tDiffuse, clamp(waveUv - chromaShift, vec2(0.002), vec2(0.998))).b;
+      vec3 col = vec3(red, green, blue);
+
+      // Wrong colors: wild rotating hue shift + acid saturation & channel swap accents
+      float hueAngle = time * 1.65 + sin(r * 7.0 - time * 2.4) * 1.4;
+      vec3 shifted = hueRotate(col, hueAngle);
+      vec3 swapped = vec3(shifted.b * 0.9 + col.g * 0.1, shifted.r, shifted.g * 0.85 + col.b * 0.15);
+      vec3 finalCol = mix(col, mix(shifted, swapped, 0.35 + 0.25 * sin(time * 1.4)), intensity);
+
+      // Punchy saturation boost while keeping courtroom faces readable
+      float luma = dot(finalCol, vec3(0.299, 0.587, 0.114));
+      finalCol = mix(vec3(luma), finalCol, 1.0 + 0.55 * intensity);
+
+      gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
+    }
+  `,
+};
 
 export interface EngineCallbacks {
   send: (msg: ClientMessage) => void;
@@ -103,6 +173,14 @@ export class CourtroomEngine {
   private lieDetectorState: LieDetectorState | null = null;
   private lieDetectorVisual: LieDetectorVisual;
   private paparazzi: PaparazziEventController;
+  private smokeBomb: SmokeBombEventController;
+  private composer: EffectComposer | null = null;
+  private feverTripPass: ShaderPass | null = null;
+  private wasTripActive = false;
+  private wasBaseFovModified = false;
+  private boomboxState: BoomboxState | null = null;
+  private boomboxEqLevels: number[] = [0, 0, 0, 0, 0, 0, 0];
+  private boomboxDiscoColor = new THREE.Color();
   private lastScreenFlash = 0;
 
   // Local player physics / camera state (zoomed-in by default!)
@@ -210,11 +288,27 @@ export class CourtroomEngine {
     this.paparazzi = new PaparazziEventController(this.scene);
     this.paparazzi.onCameraShutter = () => this.audio.playCameraShutter();
     this.paparazzi.onBooChorus = () => this.audio.playCrowdBoo();
+    this.smokeBomb = new SmokeBombEventController(this.scene);
+    this.smokeBomb.onDetonate = (x, y, z) => {
+      this.audio.playSmokeBombPop();
+      this.effects.spawnSmokeBombCloud(x, y, z);
+      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 1.35);
+    };
+    this.smokeBomb.onGremlinLaugh = () => {
+      this.audio.playGremlinLaugh();
+    };
     this.effects = new CourtroomEffects(this.scene, this.textures);
     // Show 3 random pictures from /pictures on the live main menu courtroom immediately
     this.syncWallPictures(pickRandomWallPictures(getBundledWallPictures(), 3));
 
     if (!this.isSoftwareGl) {
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      this.composer.setSize(w, h);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.composer.addPass(new OutputPass());
+      this.feverTripPass = new ShaderPass(FeverTripShader);
+      this.composer.addPass(this.feverTripPass);
       this.renderer.compile(this.scene, this.camera);
     }
 
@@ -316,6 +410,12 @@ export class CourtroomEngine {
     } else {
       this.paparazzi.clear();
     }
+    if (snapshot.smokeBomb && snapshot.smokeBomb.active) {
+      this.smokeBomb.start(snapshot.smokeBomb, snapshot.serverTime);
+    } else {
+      this.smokeBomb.clear();
+    }
+    this.syncBoombox(snapshot.boombox ?? null);
     if (Array.isArray(snapshot.wallPictures)) {
       this.syncWallPictures(snapshot.wallPictures);
     }
@@ -657,6 +757,36 @@ export class CourtroomEngine {
     this.audio.playBribeKaching(pan, distScale);
   }
 
+  public syncBoombox(boombox: BoomboxState | null): void {
+    const wasActive = Boolean(this.boomboxState?.active);
+    const nowActive = Boolean(boombox?.active);
+    this.boomboxState = boombox ? { ...boombox } : null;
+    this.courtroom.boomboxGroup.visible = nowActive;
+    if (nowActive && !wasActive) {
+      this.audio.startBoombox();
+      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.35);
+    } else if (!nowActive && wasActive) {
+      this.audio.stopBoombox();
+      this.courtroom.boomboxLight.intensity = 0;
+    }
+  }
+
+  public triggerBoombox(boombox: BoomboxState | null): void {
+    this.syncBoombox(boombox);
+  }
+
+  public triggerHugeFart(x: number, y: number, z: number, yaw: number): void {
+    this.audio.playHugeFart();
+    this.effects.spawnFartCloud(x, y, z, yaw);
+  }
+
+  public triggerSmokeBomb(event: SmokeBombEventState): void {
+    this.audio.playDoorBoom();
+    this.effects.spawnPaperBurst(0, 1.2, 9.6, 14);
+    this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 1.05);
+    this.smokeBomb.start(event);
+  }
+
   private touchMoveF = 0;
   private touchMoveR = 0;
 
@@ -763,6 +893,12 @@ export class CourtroomEngine {
     }
     this.props.clear();
     this.effects.clearBlood();
+    this.smokeBomb.clear();
+    this.audio.setPitchOctaveUp(false);
+    this.voiceChat?.setOctaveUp(false);
+    this.wasTripActive = false;
+    this.renderer.domElement.style.filter = '';
+    this.syncBoombox(null);
   }
 
   private bindEvents(): void {
@@ -1110,6 +1246,10 @@ export class CourtroomEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      this.composer.setSize(w, h);
+    }
   }
 
   private findNearestProp(local: PlayerState, maxDist: number, knockOnly = false): PropVisual | null {
@@ -1221,7 +1361,9 @@ export class CourtroomEngine {
       } else if (this.hoveredInteractable === 'blue_button') {
         this.setPrompt('Click BLUE button · Run Lie Detector Test');
       } else if (this.hoveredInteractable === 'gavel') {
-        this.setPrompt('Click Hammer · Deafening Slam');
+        this.setPrompt(
+          local.role === 'judge' ? 'Click Hammer · Deafening Slam' : 'Judge Hammer · Judge only'
+        );
       } else if (local.heldPropId) {
         this.targetedProp = null;
         this.setTargetPropLabel(null);
@@ -1412,7 +1554,8 @@ export class CourtroomEngine {
           : Math.sin((this.gavelAnimTimer / 0.34) * Math.PI);
       this.courtroom.gavelPivot.rotation.z = wave * 0.88 - 0.16;
     } else {
-      const hoverLift = this.hoveredInteractable === 'gavel' ? 0.36 : 0.22;
+      const localRole = this.localPlayerId ? this.players.get(this.localPlayerId)?.role : null;
+      const hoverLift = this.hoveredInteractable === 'gavel' && localRole === 'judge' ? 0.36 : 0.22;
       this.courtroom.gavelPivot.rotation.z = THREE.MathUtils.damp(this.courtroom.gavelPivot.rotation.z, hoverLift, 10, dt);
     }
 
@@ -1611,12 +1754,16 @@ export class CourtroomEngine {
       this.elapsed,
       papTarget ? { x: papTarget.x, y: papTarget.y, z: papTarget.z } : null
     );
-    const doorAng = this.paparazzi.getDoorAngle();
+    this.smokeBomb.update(dt, this.elapsed);
+
+    const doorAng = Math.max(this.paparazzi.getDoorAngle(), this.smokeBomb.getDoorAngle());
     this.courtroom.doorLeftPivot.rotation.y = doorAng;
     this.courtroom.doorRightPivot.rotation.y = -doorAng;
     const papShake = this.paparazzi.getShakeBoost();
-    if (papShake > 0.01) {
-      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, papShake);
+    const sbShake = this.smokeBomb.getShakeBoost();
+    const maxEventShake = Math.max(papShake, sbShake);
+    if (maxEventShake > 0.01) {
+      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, maxEventShake);
     }
     const flash = this.paparazzi.getScreenFlash();
     if (Math.abs(flash - this.lastScreenFlash) > 0.012 || (flash === 0 && this.lastScreenFlash !== 0)) {
@@ -1624,9 +1771,82 @@ export class CourtroomEngine {
       this.callbacks.onScreenFlashChange?.(flash);
     }
 
+    // Smoke Bomb 1-minute fever trip: +1 octave voices/SFX + goofy FOV/roll wobble + wrong color distortion
+    const tripIntensity = this.smokeBomb.getTripIntensity();
+    const tripActive = tripIntensity > 0.02;
+    if (tripActive !== this.wasTripActive) {
+      this.wasTripActive = tripActive;
+      this.audio.setPitchOctaveUp(tripActive);
+      this.voiceChat?.setOctaveUp(tripActive);
+    }
+    if (tripIntensity > 0.005) {
+      this.camera.fov = 50 + Math.sin(this.elapsed * 3.1) * 7.5 * tripIntensity;
+      this.camera.updateProjectionMatrix();
+      this.camera.rotateZ(Math.sin(this.elapsed * 2.4) * 0.055 * tripIntensity);
+      this.wasBaseFovModified = true;
+    } else if (this.wasBaseFovModified) {
+      this.wasBaseFovModified = false;
+      this.camera.fov = 50;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // BoomBoxBlast 3D speaker thump, EQ bounce, disco light & beat-synced building shake
+    if (this.boomboxState?.active) {
+      this.courtroom.boomboxGroup.visible = true;
+      const beat = this.audio.getBoomboxBeatStrength();
+      this.audio.fillBoomboxEqBands(this.boomboxEqLevels);
+      this.courtroom.boomboxGroup.scale.setScalar(1 + beat * 0.11);
+      this.courtroom.boomboxGroup.rotation.z = Math.sin(this.elapsed * 22) * beat * 0.04;
+      for (const woofer of this.courtroom.boomboxWoofers) {
+        woofer.scale.set(1 + beat * 0.16, 1 + beat * 0.28, 1 + beat * 0.16);
+      }
+      for (let i = 0; i < this.courtroom.boomboxEqBars.length; i++) {
+        const bar = this.courtroom.boomboxEqBars[i];
+        const lvl = this.boomboxEqLevels[i] ?? 0.2;
+        bar.scale.y = 0.22 + lvl * 2.15;
+      }
+      this.boomboxDiscoColor.setHSL((this.elapsed * 0.6) % 1, 0.92, 0.56);
+      this.courtroom.boomboxLight.color.copy(this.boomboxDiscoColor);
+      this.courtroom.boomboxLight.intensity = 2.8 + beat * 22;
+      this.effects.shakeAmount = Math.max(this.effects.shakeAmount, 0.08 + beat * 1.18);
+    } else if (this.courtroom.boomboxGroup.visible) {
+      this.courtroom.boomboxGroup.visible = false;
+      this.courtroom.boomboxLight.intensity = 0;
+    }
+
+    // Physical building tremor when heavy blast, fart quake, or BoomBoxBlast beat hits
+    if (this.effects.shakeAmount > 0.05) {
+      const buildingShake = Math.min(0.24, this.effects.shakeAmount * 0.14);
+      this.courtroom.group.position.set(
+        (Math.random() - 0.5) * buildingShake,
+        (Math.random() - 0.5) * buildingShake * 0.85,
+        (Math.random() - 0.5) * buildingShake
+      );
+      this.courtroom.group.rotation.z = (Math.random() - 0.5) * buildingShake * 0.035;
+    } else if (
+      this.courtroom.group.position.x !== 0 ||
+      this.courtroom.group.position.y !== 0 ||
+      this.courtroom.group.rotation.z !== 0
+    ) {
+      this.courtroom.group.position.set(0, 0, 0);
+      this.courtroom.group.rotation.z = 0;
+    }
+
     this.effects.update(dt, this.elapsed);
     this.audio.updateFireAmbience(this.effects.getFireIntensity());
-    this.renderer.render(this.scene, this.camera);
+    if (tripIntensity > 0.005 && this.composer && this.feverTripPass && !this.isSoftwareGl) {
+      this.feverTripPass.uniforms.time.value = this.elapsed;
+      this.feverTripPass.uniforms.intensity.value = tripIntensity;
+      this.composer.render();
+    } else {
+      if (this.isSoftwareGl) {
+        this.renderer.domElement.style.filter =
+          tripIntensity > 0.005
+            ? `hue-rotate(${Math.round((this.elapsed * 110) % 360)}deg) saturate(${(1 + tripIntensity * 0.9).toFixed(2)})`
+            : '';
+      }
+      this.renderer.render(this.scene, this.camera);
+    }
 
     if (this.isSoftwareGl) {
       this.afterDraw(this.tick);
@@ -1637,12 +1857,19 @@ export class CourtroomEngine {
 
   public dispose(): void {
     this.disposed = true;
+    this.audio.stopBoombox();
+    this.audio.setPitchOctaveUp(false);
+    this.voiceChat?.setOctaveUp(false);
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
     this.resizeObserver.disconnect();
     this.cleanupEvents();
     this.clearEntities();
     this.paparazzi.dispose();
+    this.smokeBomb.dispose();
+    this.composer?.dispose();
+    this.composer = null;
+    this.feverTripPass = null;
     this.lieDetectorVisual.dispose();
     for (const slot of this.courtroom.wallPictureSlots) {
       if (slot.activeTexture) {

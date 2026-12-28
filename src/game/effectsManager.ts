@@ -432,6 +432,130 @@ export class CourtroomEffects {
     this.decals.push({ mesh: decal, age: 0, maxLife: 18, baseOpacity: 0.94 });
   }
 
+  public spawnFartCloud(x: number, y: number, z: number, yaw: number): void {
+    // Huge building-wide quake!
+    this.shakeAmount = Math.max(this.shakeAmount, 2.25);
+
+    const backX = -Math.sin(yaw);
+    const backZ = -Math.cos(yaw);
+    const originY = Math.max(0.55, y + 0.72);
+
+    // Dual expanding noxious shockwave rings
+    const ringSpecs = [
+      { color: 0x84cc16, opacity: 0.82, life: 0.75, maxScale: 13.5, inner: 0.2, outer: 0.52 },
+      { color: 0x4d7c0f, opacity: 0.68, life: 1.05, maxScale: 19.5, inner: 0.22, outer: 0.48 },
+    ];
+    for (const spec of ringSpecs) {
+      const ringGeo = new THREE.RingGeometry(spec.inner, spec.outer, 32);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: spec.color,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: spec.opacity,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(x + backX * 0.35, Math.max(0.08, y + 0.14), z + backZ * 0.35);
+      this.scene.add(ring);
+      this.rings.push({ mesh: ring, age: 0, life: spec.life, maxScale: spec.maxScale });
+    }
+
+    // 46 billowing toxic green & swamp-olive fart cloud puffs
+    const colors = [0x84cc16, 0x65a30d, 0xa3e635, 0x4d7c0f, 0xbef264];
+    for (let i = 0; i < 46; i++) {
+      const col = colors[i % colors.length];
+      const mat = new THREE.MeshStandardMaterial({
+        color: col,
+        emissive: col,
+        emissiveIntensity: 0.38,
+        roughness: 0.92,
+        transparent: true,
+        opacity: 0.82,
+      });
+      const mesh = new THREE.Mesh(this.puffGeo, mat);
+      mesh.position.set(
+        x + backX * 0.32 + (Math.random() - 0.5) * 0.35,
+        originY + (Math.random() - 0.5) * 0.32,
+        z + backZ * 0.32 + (Math.random() - 0.5) * 0.35
+      );
+      mesh.scale.setScalar(0.95 + Math.random() * 1.15);
+      this.scene.add(mesh);
+      const angle = Math.random() * Math.PI * 2;
+      const radial = 0.9 + Math.random() * 3.4;
+      const jet = 2.6 + Math.random() * 4.4;
+      this.puffs.push({
+        mesh,
+        vx: backX * jet + Math.cos(angle) * radial,
+        vy: 0.65 + Math.random() * 2.5,
+        vz: backZ * jet + Math.sin(angle) * radial,
+        grow: 2.2 + Math.random() * 1.2,
+        age: 0,
+        life: 2.4 + Math.random() * 1.8,
+        gravity: -0.75, // Rises & hangs dramatically in the courtroom
+      });
+    }
+  }
+
+  public spawnSmokeBombCloud(x: number, y: number, z: number): void {
+    this.shakeAmount = Math.max(this.shakeAmount, 1.05);
+
+    // Expanding psychedelic shockwave rings across courtroom floor
+    const ringSpecs = [
+      { color: 0xd946ef, opacity: 0.85, life: 0.72, maxScale: 15.0, inner: 0.2, outer: 0.54 },
+      { color: 0x22d3ee, opacity: 0.75, life: 0.96, maxScale: 21.0, inner: 0.22, outer: 0.48 },
+    ];
+    for (const spec of ringSpecs) {
+      const ringGeo = new THREE.RingGeometry(spec.inner, spec.outer, 36);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: spec.color,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: spec.opacity,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(x, Math.max(0.08, y), z);
+      this.scene.add(ring);
+      this.rings.push({ mesh: ring, age: 0, life: spec.life, maxScale: spec.maxScale });
+    }
+
+    // Thick billowing neon-purple / magenta / acid-green smoke bomb clouds
+    const colors = [0xc026d3, 0xa855f7, 0x22d3ee, 0x84cc16, 0xf472b6, 0xe879f9];
+    for (let i = 0; i < 68; i++) {
+      const col = colors[i % colors.length];
+      const mat = new THREE.MeshStandardMaterial({
+        color: col,
+        emissive: col,
+        emissiveIntensity: 0.52,
+        roughness: 0.9,
+        transparent: true,
+        opacity: 0.88,
+      });
+      const mesh = new THREE.Mesh(this.puffGeo, mat);
+      mesh.position.set(
+        x + (Math.random() - 0.5) * 0.9,
+        Math.max(0.25, y + Math.random() * 0.65),
+        z + (Math.random() - 0.5) * 0.9
+      );
+      mesh.scale.setScalar(1.25 + Math.random() * 1.45);
+      this.scene.add(mesh);
+      const angle = Math.random() * Math.PI * 2;
+      const spd = 1.4 + Math.random() * 5.8;
+      this.puffs.push({
+        mesh,
+        vx: Math.cos(angle) * spd,
+        vy: 1.0 + Math.random() * 3.4,
+        vz: Math.sin(angle) * spd,
+        grow: 2.8 + Math.random() * 1.6,
+        age: 0,
+        life: 3.4 + Math.random() * 2.4,
+        gravity: -0.65,
+      });
+    }
+  }
+
   public spawnDynamiteExplosion(x: number, y: number, z: number): void {
     this.shakeAmount = 1.45;
 

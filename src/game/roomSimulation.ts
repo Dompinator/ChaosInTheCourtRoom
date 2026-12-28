@@ -4,6 +4,7 @@ import {
   computeBribeSpot,
   computeLieDetectorPlacement,
   resolveRolePlacement,
+  type BoomboxState,
   type BribeState,
   type ChatFeedItem,
   type ClientMessage,
@@ -20,6 +21,7 @@ import {
   type PlayerState,
   type RoomSnapshot,
   type ServerMessage,
+  type SmokeBombEventState,
   type VerdictRecord,
   type WitnessSide,
 } from './types';
@@ -187,6 +189,8 @@ export class BrowserRoomSimulation {
   private bribe: BribeState | null = null;
   private fire: CourtroomFireState | null = null;
   private paparazzi: PaparazziEventState | null = null;
+  private boombox: BoomboxState | null = null;
+  private smokeBomb: SmokeBombEventState | null = null;
   private judgeWalkGoal: {
     judgeId: string;
     startX: number;
@@ -530,6 +534,8 @@ export class BrowserRoomSimulation {
         this.bribe = null;
         this.fire = null;
         this.paparazzi = null;
+        this.boombox = null;
+        this.smokeBomb = null;
         this.judgeWalkGoal = null;
         this.judgeId = null;
 
@@ -1021,6 +1027,10 @@ export class BrowserRoomSimulation {
       }
 
       case 'judge:gavel': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can use the hammer!' });
+          return;
+        }
         this.transport.broadcast({
           type: 'effect:gavel',
           judgeId: player.id,
@@ -1807,6 +1817,92 @@ export class BrowserRoomSimulation {
         return;
       }
 
+      case 'judge:toggleBoombox': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can blast the BoomBox!' });
+          return;
+        }
+        const nextActive = !this.boombox?.active;
+        this.boombox = nextActive
+          ? {
+              active: true,
+              startedAt: Date.now(),
+              judgeId: player.id,
+              judgeName: player.name,
+            }
+          : null;
+        this.transport.broadcast({ type: 'effect:boombox', boombox: this.boombox });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: nextActive
+            ? '📻 Blasted the BOOMBOX on the Judge bench at MAX VOLUME!!'
+            : '📻 Turned off the Judge bench Boombox.',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:fart': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can trigger Huge Fart!' });
+          return;
+        }
+        const target = this.players.get(msg.targetId);
+        if (!target || target.id === this.judgeId) return;
+        target.lastSpeechText = '💨 *PRRRT!!*';
+        target.lastSpeechUntil = Date.now() + 2600;
+        this.transport.broadcast({ type: 'player:updated', player: target });
+        this.transport.broadcast({
+          type: 'effect:fart',
+          targetId: target.id,
+          targetName: target.name,
+          x: target.x,
+          y: target.y,
+          z: target.z,
+          yaw: target.yaw,
+        });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: `💨 ${target.name} just ripped a BUILDING-SHAKING FART!!`,
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      case 'judge:smokeBomb': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can summon the Smoke Bomb Guy!' });
+          return;
+        }
+        const event: SmokeBombEventState = {
+          active: true,
+          startedAt: Date.now(),
+          detonateAtMs: 1800,
+          tripDurationMs: 60000,
+          judgeId: player.id,
+          judgeName: player.name,
+        };
+        this.smokeBomb = event;
+        this.transport.broadcast({ type: 'effect:smokeBomb', event });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: '💨🤪 A chaotic stranger BURST THROUGH the doors, threw a MYSTERY SMOKE BOMB, went "heheheh", and bolted out! (60s Fever Trip!)',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
       case 'player:emote': {
         if (player.eliminatedUntil > Date.now()) return;
         const valid = msg.emote === 'cry' || msg.emote === 'laugh' || msg.emote === 'uwu' ? msg.emote : 'laugh';
@@ -2037,6 +2133,8 @@ export class BrowserRoomSimulation {
       bribe: this.bribe,
       fire: this.fire,
       paparazzi: this.paparazzi,
+      boombox: this.boombox,
+      smokeBomb: this.smokeBomb,
       wallPictures: this.wallPictures,
       serverTime: Date.now(),
     };
@@ -2060,6 +2158,17 @@ export class BrowserRoomSimulation {
         this.fire.fadeDurationMs;
       if (now >= fireEnd) {
         this.fire = null;
+        this.broadcastSnapshot();
+      }
+    }
+
+    if (this.smokeBomb) {
+      const smokeEnd =
+        this.smokeBomb.startedAt +
+        this.smokeBomb.detonateAtMs +
+        this.smokeBomb.tripDurationMs;
+      if (now >= smokeEnd) {
+        this.smokeBomb = null;
         this.broadcastSnapshot();
       }
     }
