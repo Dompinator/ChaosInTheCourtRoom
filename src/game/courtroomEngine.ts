@@ -7,6 +7,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { CourtroomAudio } from './audioEngine';
 import { animateCharacterRig, createCharacterRig, syncCharacterAppearance, type CharacterRig } from './characterFactory';
 import { buildCourtroom, type CourtroomBuildResult } from './courtroomBuilder';
+import { buildConcertArena, type ConcertArenaBuildResult } from './concertArenaBuilder';
 import { CourtroomEffects } from './effectsManager';
 import { createCourtroomTextures, type CourtroomTextureSet } from './proceduralTextures';
 import { createLieDetectorVisual, type LieDetectorVisual } from './lieDetectorVisual';
@@ -16,6 +17,7 @@ import { buildPropMesh } from './propFactory';
 import type {
   BoomboxState,
   ClientMessage,
+  ConcertArenaState,
   EmoteKind,
   LieDetectorState,
   PaparazziEventState,
@@ -26,6 +28,7 @@ import type {
   SmokeBombEventState,
 } from './types';
 import { COURTROOM_BOUNDS } from './types';
+import { CONCERT_ARENA_BOUNDS, getConcertArenaFloorY } from './concertArenaLayout';
 import type { VoiceChatManager } from './voiceChat';
 import { getBundledWallPictures, pickRandomWallPictures, resolveWallPictureUrl } from './wallPictures';
 
@@ -181,6 +184,11 @@ export class CourtroomEngine {
   private boomboxState: BoomboxState | null = null;
   private boomboxEqLevels: number[] = [0, 0, 0, 0, 0, 0, 0];
   private boomboxDiscoColor = new THREE.Color();
+  private courtroomLights: THREE.Light[] = [];
+  private concertArenaVisual: ConcertArenaBuildResult;
+  private concertArenaState: ConcertArenaState | null = null;
+  private concertEqLevels: number[] = new Array(16).fill(0.16);
+  private lastConcertSongKey: string | null = null;
   private lastScreenFlash = 0;
 
   // Local player physics / camera state (zoomed-in by default!)
@@ -248,7 +256,7 @@ export class CourtroomEngine {
     this.scene.background = new THREE.Color(0x211710);
     this.scene.fog = new THREE.FogExp2(0x211710, 0.017);
 
-    this.camera = new THREE.PerspectiveCamera(50, w / h, 0.08, 80);
+    this.camera = new THREE.PerspectiveCamera(50, w / h, 0.08, 180);
     this.camera.position.set(2.4, 2.55, 1.8);
     this.camera.lookAt(0, 1.45, -6.2);
 
@@ -279,10 +287,13 @@ export class CourtroomEngine {
     const rimFill = new THREE.DirectionalLight(0x90aed8, 0.62);
     rimFill.position.set(8.5, 5.2, -7);
     this.scene.add(rimFill);
+    this.courtroomLights = [hemi, sunKey, rimFill];
 
     this.textures = createCourtroomTextures(this.renderer.capabilities.getMaxAnisotropy());
     this.courtroom = buildCourtroom(this.textures);
     this.scene.add(this.courtroom.group);
+    this.concertArenaVisual = buildConcertArena();
+    this.scene.add(this.concertArenaVisual.group);
     this.lieDetectorVisual = createLieDetectorVisual();
     this.scene.add(this.lieDetectorVisual.group);
     this.paparazzi = new PaparazziEventController(this.scene);
@@ -416,6 +427,7 @@ export class CourtroomEngine {
       this.smokeBomb.clear();
     }
     this.syncBoombox(snapshot.boombox ?? null);
+    this.syncConcertArena(snapshot.concertArena ?? null);
     if (Array.isArray(snapshot.wallPictures)) {
       this.syncWallPictures(snapshot.wallPictures);
     }
@@ -787,6 +799,83 @@ export class CourtroomEngine {
     this.smokeBomb.start(event);
   }
 
+  public syncConcertArena(state: ConcertArenaState | null): void {
+    const wasActive = Boolean(this.concertArenaState?.active);
+    const nowActive = Boolean(state?.active);
+    this.concertArenaState = state ? { ...state } : null;
+
+    this.concertArenaVisual.group.visible = nowActive;
+    this.courtroom.group.visible = !nowActive;
+    for (const light of this.courtroomLights) {
+      light.visible = !nowActive;
+    }
+
+    if (nowActive && state) {
+      if (this.scene.background instanceof THREE.Color) {
+        this.scene.background.setHex(0x090b18);
+      }
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.setHex(0x090b18);
+        this.scene.fog.density = 0.0085;
+      }
+
+      if (state.phase === 'intro') {
+        this.concertArenaVisual.setBannerText(
+          'JUDGE ON STAGE',
+          `${state.judgeName} has the mic — press START when ready`,
+          '#fbbf24'
+        );
+        if (this.lastConcertSongKey !== null) {
+          this.audio.stopConcertSong();
+          this.lastConcertSongKey = null;
+        }
+      } else {
+        this.concertArenaVisual.setBannerText(
+          `ON STAGE: ${state.performerName ?? 'PERFORMER'}`,
+          `♪ ${state.songTitle ?? 'Concert Track'}`,
+          '#38bdf8'
+        );
+        const songKey = `${state.songPath ?? ''}@${state.songStartedAt}`;
+        if (state.songPath && songKey !== this.lastConcertSongKey) {
+          this.lastConcertSongKey = songKey;
+          this.audio.startConcertSong(state.songPath, state.songStartedAt);
+        }
+      }
+
+      if (!wasActive) {
+        this.hoveredInteractable = null;
+        const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+        if (local) {
+          this.camYaw = local.yaw + Math.PI;
+          this.camPitch = -0.05;
+        }
+      }
+    } else {
+      if (this.scene.background instanceof THREE.Color) {
+        this.scene.background.setHex(0x211710);
+      }
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.setHex(0x211710);
+        this.scene.fog.density = 0.017;
+      }
+      if (this.lastConcertSongKey !== null || wasActive) {
+        this.audio.stopConcertSong();
+        this.lastConcertSongKey = null;
+      }
+      if (wasActive) {
+        const local = this.localPlayerId ? this.players.get(this.localPlayerId) : null;
+        if (local) {
+          this.camYaw = local.yaw + Math.PI;
+          this.camPitch = local.seatedSeatId === 'judge_throne' ? -0.22 : -0.08;
+        }
+      }
+    }
+  }
+
+  public triggerConcertEffect(state: ConcertArenaState | null): void {
+    this.syncConcertArena(state);
+  }
+
   private touchMoveF = 0;
   private touchMoveR = 0;
 
@@ -899,6 +988,7 @@ export class CourtroomEngine {
     this.wasTripActive = false;
     this.renderer.domElement.style.filter = '';
     this.syncBoombox(null);
+    this.syncConcertArena(null);
   }
 
   private bindEvents(): void {
@@ -912,6 +1002,7 @@ export class CourtroomEngine {
     el.addEventListener('webglcontextlost', onContextLost);
 
     const getInteractableMeshes = (): THREE.Object3D[] => {
+      if (this.concertArenaState?.active) return [];
       const list: THREE.Object3D[] = [
         ...this.courtroom.redButtonInteractMeshes,
         ...this.courtroom.gavelInteractMeshes,
@@ -1317,10 +1408,13 @@ export class CourtroomEngine {
     }
     local.vy = 0;
 
+    const inArena = Boolean(this.concertArenaState?.active);
+    const activeBounds = inArena ? CONCERT_ARENA_BOUNDS : COURTROOM_BOUNDS;
+
     if (!eliminated && !local.isRagdoll) {
       local.yaw = this.camYaw + Math.PI;
 
-      // Acquitted (NOT GUILTY) defendant stands up and can freely walk around the courtroom with WASD!
+      // Acquitted / stage performer stands up and can freely walk around the courtroom or arena!
       if (local.canWalk && !this.overlayOpen) {
         let moveF = this.touchMoveF;
         let moveR = this.touchMoveR;
@@ -1333,22 +1427,22 @@ export class CourtroomEngine {
           moveF /= len;
           moveR /= len;
           const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-          const speed = sprinting ? 6.6 : 4.2;
+          const speed = sprinting ? (inArena ? 9.5 : 6.6) : inArena ? 6.2 : 4.2;
           const fwdX = -Math.sin(this.camYaw);
           const fwdZ = -Math.cos(this.camYaw);
           const rightX = Math.cos(this.camYaw);
           const rightZ = -Math.sin(this.camYaw);
           local.x = THREE.MathUtils.clamp(
             local.x + (fwdX * moveF + rightX * moveR) * speed * dt,
-            COURTROOM_BOUNDS.minX + 0.35,
-            COURTROOM_BOUNDS.maxX - 0.35
+            activeBounds.minX + 0.45,
+            activeBounds.maxX - 0.45
           );
           local.z = THREE.MathUtils.clamp(
             local.z + (fwdZ * moveF + rightZ * moveR) * speed * dt,
-            COURTROOM_BOUNDS.minZ + 0.35,
-            COURTROOM_BOUNDS.maxZ - 0.35
+            activeBounds.minZ + 0.45,
+            activeBounds.maxZ - 0.45
           );
-          local.y = 0;
+          local.y = inArena ? getConcertArenaFloorY(local.x, local.z) : 0;
           local.seatedSeatId = null;
           local.isMoving = true;
           local.isSprinting = sprinting;
@@ -1441,18 +1535,18 @@ export class CourtroomEngine {
       const dist = 2.15;
       const desiredX = THREE.MathUtils.clamp(
         local.x + Math.sin(this.orbitCamYaw) * Math.cos(this.orbitCamPitch) * dist,
-        COURTROOM_BOUNDS.minX + 0.4,
-        COURTROOM_BOUNDS.maxX - 0.4
+        activeBounds.minX + 0.45,
+        activeBounds.maxX - 0.45
       );
       const desiredZ = THREE.MathUtils.clamp(
         local.z + Math.cos(this.orbitCamYaw) * Math.cos(this.orbitCamPitch) * dist,
-        COURTROOM_BOUNDS.minZ + 0.4,
-        COURTROOM_BOUNDS.maxZ - 0.4
+        activeBounds.minZ + 0.45,
+        activeBounds.maxZ - 0.45
       );
       const desiredY = THREE.MathUtils.clamp(
         local.y + 1.58 - Math.sin(this.orbitCamPitch) * dist,
-        0.75,
-        COURTROOM_BOUNDS.ceilingY - 0.6
+        Math.max(0.75, local.y + 0.55),
+        activeBounds.ceilingY - 0.7
       );
       _targetPos.set(desiredX + shakeX, desiredY + shakeY, desiredZ);
       this.camera.position.lerp(_targetPos, 1 - Math.exp(-12 * dt));
@@ -1475,18 +1569,18 @@ export class CourtroomEngine {
       const dist = 2.35; // Zoomed-in close-up camera even in 3rd-person!
       const desiredX = THREE.MathUtils.clamp(
         local.x + Math.sin(this.camYaw) * Math.cos(this.camPitch) * dist,
-        COURTROOM_BOUNDS.minX + 0.4,
-        COURTROOM_BOUNDS.maxX - 0.4
+        activeBounds.minX + 0.45,
+        activeBounds.maxX - 0.45
       );
       const desiredZ = THREE.MathUtils.clamp(
         local.z + Math.cos(this.camYaw) * Math.cos(this.camPitch) * dist,
-        COURTROOM_BOUNDS.minZ + 0.4,
-        COURTROOM_BOUNDS.maxZ - 0.4
+        activeBounds.minZ + 0.45,
+        activeBounds.maxZ - 0.45
       );
       const desiredY = THREE.MathUtils.clamp(
         local.y + 1.85 - Math.sin(this.camPitch) * dist,
-        0.95,
-        COURTROOM_BOUNDS.ceilingY - 0.6
+        Math.max(0.95, local.y + 0.65),
+        activeBounds.ceilingY - 0.7
       );
       _targetPos.set(desiredX + shakeX, desiredY + shakeY, desiredZ);
       this.camera.position.lerp(_targetPos, 1 - Math.exp(-10 * dt));
@@ -1635,13 +1729,18 @@ export class CourtroomEngine {
         rig.currentYaw += deltaYaw * (1 - Math.exp(-12 * dt));
         rig.root.rotation.y = rig.currentYaw;
 
+        const isStageSpeaker =
+          Boolean(this.concertArenaState?.active) &&
+          ((this.concertArenaState?.phase === 'intro' && id === this.concertArenaState.judgeId) ||
+            (this.concertArenaState?.phase === 'performing' && id === this.concertArenaState.performerId));
+
         this.voiceChat?.updatePeerPosition(
           id,
           rig.currentX,
           rig.currentY,
           rig.currentZ,
           player.mutedByJudge,
-          player.megaphoneActive
+          player.megaphoneActive || isStageSpeaker
         );
       }
 
@@ -1664,8 +1763,11 @@ export class CourtroomEngine {
       }
     }
 
+    const inArenaNow = Boolean(this.concertArenaState?.active);
     // Interpolate physics props (with crisp first-person held viewmodel for local player)
     for (const pv of this.props.values()) {
+      pv.group.visible = !inArenaNow || Boolean(pv.state.heldById);
+      if (!pv.group.visible) continue;
       if (pv.state.heldById) {
         const holder = this.players.get(pv.state.heldById);
         if (holder) {
@@ -1739,13 +1841,25 @@ export class CourtroomEngine {
       pv.group.quaternion.copy(_quatTmp);
     }
 
-    this.lieDetectorVisual.update(
-      this.lieDetectorState,
-      dt,
-      this.elapsed,
-      nowEpoch,
-      this.hoveredInteractable === 'blue_button'
-    );
+    if (inArenaNow && this.concertArenaState) {
+      this.lieDetectorVisual.group.visible = false;
+      const performing = this.concertArenaState.phase === 'performing';
+      const beat = performing ? this.audio.getConcertBeatStrength() : 0;
+      if (performing) {
+        this.audio.fillConcertEqBands(this.concertEqLevels);
+      } else {
+        this.concertEqLevels.fill(0.15);
+      }
+      this.concertArenaVisual.update(dt, this.elapsed, beat, performing, this.concertEqLevels);
+    } else {
+      this.lieDetectorVisual.update(
+        this.lieDetectorState,
+        dt,
+        this.elapsed,
+        nowEpoch,
+        this.hoveredInteractable === 'blue_button'
+      );
+    }
 
     const papTargetId = this.paparazzi.getActiveTargetId();
     const papTarget = papTargetId ? this.players.get(papTargetId) : null;
@@ -1756,9 +1870,11 @@ export class CourtroomEngine {
     );
     this.smokeBomb.update(dt, this.elapsed);
 
-    const doorAng = Math.max(this.paparazzi.getDoorAngle(), this.smokeBomb.getDoorAngle());
-    this.courtroom.doorLeftPivot.rotation.y = doorAng;
-    this.courtroom.doorRightPivot.rotation.y = -doorAng;
+    if (!inArenaNow) {
+      const doorAng = Math.max(this.paparazzi.getDoorAngle(), this.smokeBomb.getDoorAngle());
+      this.courtroom.doorLeftPivot.rotation.y = doorAng;
+      this.courtroom.doorRightPivot.rotation.y = -doorAng;
+    }
     const papShake = this.paparazzi.getShakeBoost();
     const sbShake = this.smokeBomb.getShakeBoost();
     const maxEventShake = Math.max(papShake, sbShake);
@@ -1791,7 +1907,7 @@ export class CourtroomEngine {
     }
 
     // BoomBoxBlast 3D speaker thump, EQ bounce, disco light & beat-synced building shake
-    if (this.boomboxState?.active) {
+    if (!inArenaNow && this.boomboxState?.active) {
       this.courtroom.boomboxGroup.visible = true;
       const beat = this.audio.getBoomboxBeatStrength();
       this.audio.fillBoomboxEqBands(this.boomboxEqLevels);
@@ -1815,7 +1931,7 @@ export class CourtroomEngine {
     }
 
     // Physical building tremor when heavy blast, fart quake, or BoomBoxBlast beat hits
-    if (this.effects.shakeAmount > 0.05) {
+    if (!inArenaNow && this.effects.shakeAmount > 0.05) {
       const buildingShake = Math.min(0.24, this.effects.shakeAmount * 0.14);
       this.courtroom.group.position.set(
         (Math.random() - 0.5) * buildingShake,
@@ -1858,6 +1974,7 @@ export class CourtroomEngine {
   public dispose(): void {
     this.disposed = true;
     this.audio.stopBoombox();
+    this.audio.stopConcertSong();
     this.audio.setPitchOctaveUp(false);
     this.voiceChat?.setOctaveUp(false);
     cancelAnimationFrame(this.frameId);
@@ -1871,6 +1988,7 @@ export class CourtroomEngine {
     this.composer = null;
     this.feverTripPass = null;
     this.lieDetectorVisual.dispose();
+    this.concertArenaVisual.dispose();
     for (const slot of this.courtroom.wallPictureSlots) {
       if (slot.activeTexture) {
         slot.activeTexture.dispose();

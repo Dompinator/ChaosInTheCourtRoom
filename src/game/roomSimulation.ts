@@ -8,6 +8,7 @@ import {
   type BribeState,
   type ChatFeedItem,
   type ClientMessage,
+  type ConcertArenaState,
   type CourtRole,
   type CourtroomFireState,
   type EvidenceItem,
@@ -25,6 +26,14 @@ import {
   type VerdictRecord,
   type WitnessSide,
 } from './types';
+import {
+  CONCERT_ARENA_BOUNDS,
+  CONCERT_ARENA_SEATS,
+  CONCERT_STAGE_SPOT,
+  assignClusteredArenaSeats,
+  getConcertArenaFloorY,
+} from './concertArenaLayout';
+import { getBundledSongs, pickRandomSongEntry } from './concertSongs';
 import { getBundledWallPictures, pickRandomWallPictures } from './wallPictures';
 
 const OUTFIT_PALETTE = [
@@ -191,6 +200,21 @@ export class BrowserRoomSimulation {
   private paparazzi: PaparazziEventState | null = null;
   private boombox: BoomboxState | null = null;
   private smokeBomb: SmokeBombEventState | null = null;
+  private concertArena: ConcertArenaState | null = null;
+  private savedPreConcert = new Map<
+    string,
+    {
+      role: CourtRole;
+      witnessSide: WitnessSide;
+      seatedSeatId: string | null;
+      x: number;
+      y: number;
+      z: number;
+      yaw: number;
+      canWalk: boolean;
+      magnetSuspended: boolean;
+    }
+  >();
   private judgeWalkGoal: {
     judgeId: string;
     startX: number;
@@ -259,7 +283,36 @@ export class BrowserRoomSimulation {
     const isFirst = this.players.size === 0;
     const role: CourtRole = isFirst ? 'judge' : this.pickNonSpectatorJoinRole();
 
-    const placement = resolveRolePlacement(role, id, this.players.values());
+    let placement = resolveRolePlacement(role, id, this.players.values());
+    if (this.concertArena?.active) {
+      const occupied = new Set(
+        Array.from(this.players.values())
+          .map((p) => p.seatedSeatId)
+          .filter((sid): sid is string => Boolean(sid))
+      );
+      const freeSeat =
+        CONCERT_ARENA_SEATS.find((s) => !occupied.has(s.id)) ??
+        CONCERT_ARENA_SEATS[this.players.size % CONCERT_ARENA_SEATS.length];
+      this.savedPreConcert.set(id, {
+        role,
+        witnessSide:
+          role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
+        seatedSeatId: placement.seatId,
+        x: placement.x,
+        y: placement.y,
+        z: placement.z,
+        yaw: placement.yaw,
+        canWalk: false,
+        magnetSuspended: false,
+      });
+      placement = {
+        seatId: freeSeat.id,
+        x: freeSeat.x,
+        y: freeSeat.y,
+        z: freeSeat.z,
+        yaw: freeSeat.yaw,
+      };
+    }
 
     const player: PlayerState = {
       id,
@@ -399,6 +452,23 @@ export class BrowserRoomSimulation {
         this.movePlayerToRoleSpot(nextSuer, 'plaintiff');
       }
     }
+    if (this.concertArena?.active) {
+      if (this.judgeId) {
+        const currentJudge = this.players.get(this.judgeId);
+        if (currentJudge) {
+          this.concertArena.judgeId = currentJudge.id;
+          this.concertArena.judgeName = currentJudge.name;
+        }
+      } else {
+        const first = this.players.values().next().value as PlayerState | undefined;
+        if (first) {
+          this.judgeId = first.id;
+          first.role = 'judge';
+          this.concertArena.judgeId = first.id;
+          this.concertArena.judgeName = first.name;
+        }
+      }
+    }
     this.transport.broadcast({
       type: 'player:left',
       playerId: id,
@@ -451,7 +521,36 @@ export class BrowserRoomSimulation {
         const role: CourtRole =
           !this.lobbyStarted && !this.judgeId ? 'judge' : this.pickNonSpectatorJoinRole();
         const localId = makeId('loc');
-        const placement = resolveRolePlacement(role, localId, this.players.values());
+        let placement = resolveRolePlacement(role, localId, this.players.values());
+        if (this.concertArena?.active) {
+          const occupied = new Set(
+            Array.from(this.players.values())
+              .map((p) => p.seatedSeatId)
+              .filter((sid): sid is string => Boolean(sid))
+          );
+          const freeSeat =
+            CONCERT_ARENA_SEATS.find((s) => !occupied.has(s.id)) ??
+            CONCERT_ARENA_SEATS[this.players.size % CONCERT_ARENA_SEATS.length];
+          this.savedPreConcert.set(localId, {
+            role,
+            witnessSide:
+              role === 'lawyer_plaintiff' ? 'plaintiff' : role === 'lawyer_defendant' ? 'defendant' : 'neutral',
+            seatedSeatId: placement.seatId,
+            x: placement.x,
+            y: placement.y,
+            z: placement.z,
+            yaw: placement.yaw,
+            canWalk: false,
+            magnetSuspended: false,
+          });
+          placement = {
+            seatId: freeSeat.id,
+            x: freeSeat.x,
+            y: freeSeat.y,
+            z: freeSeat.z,
+            yaw: freeSeat.yaw,
+          };
+        }
         const botPlayer: PlayerState = {
           id: localId,
           ownerId: senderId,
@@ -536,6 +635,8 @@ export class BrowserRoomSimulation {
         this.paparazzi = null;
         this.boombox = null;
         this.smokeBomb = null;
+        this.concertArena = null;
+        this.savedPreConcert.clear();
         this.judgeWalkGoal = null;
         this.judgeId = null;
 
@@ -688,9 +789,11 @@ export class BrowserRoomSimulation {
         player.yaw = Number.isFinite(msg.yaw) ? msg.yaw : player.yaw;
 
         if (player.canWalk && !player.isRagdoll && !player.magnetSuspended) {
-          player.x = clamp(Number.isFinite(msg.x) ? msg.x : player.x, COURTROOM_BOUNDS.minX + 0.35, COURTROOM_BOUNDS.maxX - 0.35);
-          player.z = clamp(Number.isFinite(msg.z) ? msg.z : player.z, COURTROOM_BOUNDS.minZ + 0.35, COURTROOM_BOUNDS.maxZ - 0.35);
-          player.y = 0;
+          const inArena = Boolean(this.concertArena?.active);
+          const bounds = inArena ? CONCERT_ARENA_BOUNDS : COURTROOM_BOUNDS;
+          player.x = clamp(Number.isFinite(msg.x) ? msg.x : player.x, bounds.minX + 0.45, bounds.maxX - 0.45);
+          player.z = clamp(Number.isFinite(msg.z) ? msg.z : player.z, bounds.minZ + 0.45, bounds.maxZ - 0.45);
+          player.y = inArena ? getConcertArenaFloorY(player.x, player.z) : 0;
           player.seatedSeatId = null;
           player.isMoving = Boolean(msg.isMoving);
           player.isSprinting = Boolean(msg.isSprinting);
@@ -762,6 +865,13 @@ export class BrowserRoomSimulation {
       }
 
       case 'lawsuit:file': {
+        if (this.concertArena?.active) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: 'Return to the Courtroom before filing a lawsuit.',
+          });
+          return;
+        }
         if (this.players.size < 3) {
           this.transport.sendTo(senderId, {
             type: 'error',
@@ -1085,6 +1195,13 @@ export class BrowserRoomSimulation {
         return;
 
       case 'judge:verdict': {
+        if (this.concertArena?.active) {
+          this.transport.sendTo(senderId, {
+            type: 'error',
+            message: 'Return to the Courtroom before declaring a verdict.',
+          });
+          return;
+        }
         if (!this.lobbyStarted || this.players.size < 3) {
           this.transport.sendTo(senderId, {
             type: 'error',
@@ -1316,6 +1433,35 @@ export class BrowserRoomSimulation {
       case 'player:reenter': {
         player.eliminatedUntil = 0;
         player.magnetSuspended = false;
+        if (this.concertArena?.active) {
+          const isOnStage =
+            (this.concertArena.phase === 'intro' && player.id === this.judgeId) ||
+            (this.concertArena.phase === 'performing' && player.id === this.concertArena.performerId);
+          if (isOnStage) {
+            player.seatedSeatId = null;
+            player.canWalk = this.concertArena.phase === 'performing';
+            player.x = CONCERT_STAGE_SPOT.x;
+            player.y = CONCERT_STAGE_SPOT.y;
+            player.z = CONCERT_STAGE_SPOT.z;
+            player.yaw = CONCERT_STAGE_SPOT.yaw;
+          } else {
+            const occupied = new Set(
+              Array.from(this.players.values())
+                .filter((p) => p.id !== player.id)
+                .map((p) => p.seatedSeatId)
+                .filter((sid): sid is string => Boolean(sid))
+            );
+            const seat = CONCERT_ARENA_SEATS.find((s) => !occupied.has(s.id)) ?? CONCERT_ARENA_SEATS[0];
+            player.seatedSeatId = seat.id;
+            player.canWalk = false;
+            player.x = seat.x;
+            player.y = seat.y;
+            player.z = seat.z;
+            player.yaw = seat.yaw;
+          }
+          this.transport.broadcast({ type: 'player:updated', player });
+          return;
+        }
         this.movePlayerToRoleSpot(player, player.role);
         return;
       }
@@ -1903,6 +2049,231 @@ export class BrowserRoomSimulation {
         return;
       }
 
+      case 'judge:startConcert': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can start the Concert Arena!' });
+          return;
+        }
+        if (this.concertArena?.active) return;
+
+        this.savedPreConcert.clear();
+        for (const p of this.players.values()) {
+          this.savedPreConcert.set(p.id, {
+            role: p.role,
+            witnessSide: p.witnessSide,
+            seatedSeatId: p.seatedSeatId,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            yaw: p.yaw,
+            canWalk: p.canWalk,
+            magnetSuspended: p.magnetSuspended,
+          });
+        }
+
+        this.lieDetector = null;
+        this.lieDetectorPending = null;
+        this.bribe = null;
+        this.judgeWalkGoal = null;
+        if (this.boombox?.active) {
+          this.boombox = null;
+          this.transport.broadcast({ type: 'effect:boombox', boombox: null });
+        }
+
+        player.seatedSeatId = null;
+        player.canWalk = false;
+        player.magnetSuspended = false;
+        player.eliminatedUntil = 0;
+        player.x = CONCERT_STAGE_SPOT.x;
+        player.y = CONCERT_STAGE_SPOT.y;
+        player.z = CONCERT_STAGE_SPOT.z;
+        player.yaw = CONCERT_STAGE_SPOT.yaw;
+        player.isMoving = false;
+        player.isSprinting = false;
+        player.vy = 0;
+
+        const otherIds = Array.from(this.players.keys()).filter((id) => id !== player.id);
+        const seatMap = assignClusteredArenaSeats(otherIds);
+        for (const pid of otherIds) {
+          const op = this.players.get(pid);
+          const seat = seatMap.get(pid);
+          if (!op || !seat) continue;
+          op.seatedSeatId = seat.id;
+          op.x = seat.x;
+          op.y = seat.y;
+          op.z = seat.z;
+          op.yaw = seat.yaw;
+          op.canWalk = false;
+          op.magnetSuspended = false;
+          op.eliminatedUntil = 0;
+          op.isMoving = false;
+          op.isSprinting = false;
+          op.vy = 0;
+        }
+
+        const concertArena: ConcertArenaState = {
+          active: true,
+          phase: 'intro',
+          startedAt: Date.now(),
+          judgeId: player.id,
+          judgeName: player.name,
+          performerId: null,
+          performerName: null,
+          songPath: null,
+          songTitle: null,
+          songStartedAt: 0,
+        };
+        this.concertArena = concertArena;
+        this.transport.broadcast({ type: 'effect:concert', concertArena });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: '🏟️ Teleported everyone to the CONCERT ARENA! Judge has the mic — press START when ready!',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:concertStartShow':
+      case 'judge:concertSkip': {
+        if (player.id !== this.judgeId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge controls the Concert Stage!' });
+          return;
+        }
+        if (!this.concertArena?.active) return;
+
+        const keepPerformer =
+          msg.type === 'judge:concertSkip' &&
+          Boolean(msg.keepPerformer) &&
+          this.concertArena.phase === 'performing' &&
+          Boolean(this.concertArena.performerId && this.players.has(this.concertArena.performerId));
+
+        let performer: PlayerState | undefined;
+        if (keepPerformer && this.concertArena.performerId) {
+          performer = this.players.get(this.concertArena.performerId);
+        } else {
+          const allPlayers = Array.from(this.players.values());
+          const nonJudges = allPlayers.filter((p) => p.id !== this.judgeId);
+          const basePool = nonJudges.length > 0 ? nonJudges : allPlayers;
+          const prevId = this.concertArena.performerId;
+          const pool = basePool.length > 1 && prevId ? basePool.filter((p) => p.id !== prevId) : basePool;
+          performer = pool[Math.floor(Math.random() * pool.length)];
+        }
+        if (!performer) return;
+
+        const song = pickRandomSongEntry(getBundledSongs(), this.concertArena.songPath);
+        const isFirstStart = msg.type === 'judge:concertStartShow' || this.concertArena.phase === 'intro';
+
+        if (!keepPerformer) {
+          performer.seatedSeatId = null;
+          performer.canWalk = true;
+          performer.magnetSuspended = false;
+          performer.eliminatedUntil = 0;
+          performer.x = CONCERT_STAGE_SPOT.x;
+          performer.y = CONCERT_STAGE_SPOT.y;
+          performer.z = CONCERT_STAGE_SPOT.z;
+          performer.yaw = CONCERT_STAGE_SPOT.yaw;
+          performer.isMoving = false;
+          performer.isSprinting = false;
+          performer.vy = 0;
+
+          const audienceIds = Array.from(this.players.keys()).filter((id) => id !== performer!.id);
+          const seatMap = assignClusteredArenaSeats(audienceIds);
+          for (const pid of audienceIds) {
+            const ap = this.players.get(pid);
+            const seat = seatMap.get(pid);
+            if (!ap || !seat) continue;
+            ap.seatedSeatId = seat.id;
+            ap.x = seat.x;
+            ap.y = seat.y;
+            ap.z = seat.z;
+            ap.yaw = seat.yaw;
+            ap.canWalk = false;
+            ap.magnetSuspended = false;
+            ap.eliminatedUntil = 0;
+            ap.isMoving = false;
+            ap.isSprinting = false;
+            ap.vy = 0;
+          }
+        }
+
+        const now = Date.now();
+        const concertArena: ConcertArenaState = {
+          active: true,
+          phase: 'performing',
+          startedAt: this.concertArena.startedAt,
+          judgeId: player.id,
+          judgeName: player.name,
+          performerId: performer.id,
+          performerName: performer.name,
+          songPath: song.songPath,
+          songTitle: song.songTitle,
+          songStartedAt: now,
+        };
+        this.concertArena = concertArena;
+        this.transport.broadcast({ type: 'effect:concert', concertArena });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: 'Stage Crew',
+          senderRole: 'system',
+          text: keepPerformer
+            ? `⏭️ Song skipped! Now playing "${song.songTitle}" for ${performer.name}!`
+            : isFirstStart
+              ? `🎤 SHOWTIME! ${performer.name} is ON STAGE — "${song.songTitle}"! Everyone else take a seat!`
+              : `⏭️ NEXT UP! ${performer.name} takes the stage — "${song.songTitle}"!`,
+          kind: 'system',
+          timestamp: now,
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
+      case 'judge:endConcert': {
+        if (player.id !== this.judgeId && player.id !== this.hostId) {
+          this.transport.sendTo(senderId, { type: 'error', message: 'Only the Judge can return everyone to Court!' });
+          return;
+        }
+        if (!this.concertArena?.active) return;
+
+        for (const p of this.players.values()) {
+          const saved = this.savedPreConcert.get(p.id);
+          if (saved) {
+            p.role = saved.role;
+            p.witnessSide = saved.witnessSide;
+            p.seatedSeatId = saved.seatedSeatId;
+            p.x = saved.x;
+            p.y = saved.y;
+            p.z = saved.z;
+            p.yaw = saved.yaw;
+            p.canWalk = saved.canWalk;
+            p.magnetSuspended = saved.magnetSuspended;
+            p.isMoving = false;
+            p.isSprinting = false;
+            p.vy = 0;
+          } else {
+            p.canWalk = false;
+            p.magnetSuspended = false;
+            this.movePlayerToRoleSpot(p, p.role);
+          }
+        }
+        this.savedPreConcert.clear();
+        this.concertArena = null;
+        this.transport.broadcast({ type: 'effect:concert', concertArena: null });
+        this.pushFeed({
+          id: makeId('msg'),
+          senderName: `Judge ${player.name}`,
+          senderRole: 'judge',
+          text: '🏛️ Concert Arena ended — everyone has returned to the Courtroom!',
+          kind: 'system',
+          timestamp: Date.now(),
+        });
+        this.broadcastSnapshot();
+        return;
+      }
+
       case 'player:emote': {
         if (player.eliminatedUntil > Date.now()) return;
         const valid = msg.emote === 'cry' || msg.emote === 'laugh' || msg.emote === 'uwu' ? msg.emote : 'laugh';
@@ -2135,6 +2506,7 @@ export class BrowserRoomSimulation {
       paparazzi: this.paparazzi,
       boombox: this.boombox,
       smokeBomb: this.smokeBomb,
+      concertArena: this.concertArena,
       wallPictures: this.wallPictures,
       serverTime: Date.now(),
     };
@@ -2329,7 +2701,9 @@ export class BrowserRoomSimulation {
         prop.z += prop.vz * dt;
         integrateAngularVelocity(prop, dt);
 
-        const deskY = this.getSurfaceHeightAt(prop.x, prop.z, prop.y);
+        const inArena = Boolean(this.concertArena?.active);
+        const arenaBounds = inArena ? CONCERT_ARENA_BOUNDS : COURTROOM_BOUNDS;
+        const deskY = inArena ? -1 : this.getSurfaceHeightAt(prop.x, prop.z, prop.y);
         const targetY = Math.max(floorY, deskY + prop.halfHeight);
         let hitSurface = false;
         let hitNx = 0;
@@ -2345,24 +2719,24 @@ export class BrowserRoomSimulation {
           prop.avy *= 0.78;
           prop.avz *= 0.78;
         }
-        if (prop.x < COURTROOM_BOUNDS.minX + prop.radius) {
-          prop.x = COURTROOM_BOUNDS.minX + prop.radius;
+        if (prop.x < arenaBounds.minX + prop.radius) {
+          prop.x = arenaBounds.minX + prop.radius;
           prop.vx = Math.abs(prop.vx) * 0.48;
           hitSurface = true;
           hitNx = 1; hitNy = 0; hitNz = 0;
-        } else if (prop.x > COURTROOM_BOUNDS.maxX - prop.radius) {
-          prop.x = COURTROOM_BOUNDS.maxX - prop.radius;
+        } else if (prop.x > arenaBounds.maxX - prop.radius) {
+          prop.x = arenaBounds.maxX - prop.radius;
           prop.vx = -Math.abs(prop.vx) * 0.48;
           hitSurface = true;
           hitNx = -1; hitNy = 0; hitNz = 0;
         }
-        if (prop.z < COURTROOM_BOUNDS.minZ + prop.radius) {
-          prop.z = COURTROOM_BOUNDS.minZ + prop.radius;
+        if (prop.z < arenaBounds.minZ + prop.radius) {
+          prop.z = arenaBounds.minZ + prop.radius;
           prop.vz = Math.abs(prop.vz) * 0.48;
           hitSurface = true;
           hitNx = 0; hitNy = 0; hitNz = 1;
-        } else if (prop.z > COURTROOM_BOUNDS.maxZ - prop.radius) {
-          prop.z = COURTROOM_BOUNDS.maxZ - prop.radius;
+        } else if (prop.z > arenaBounds.maxZ - prop.radius) {
+          prop.z = arenaBounds.maxZ - prop.radius;
           prop.vz = -Math.abs(prop.vz) * 0.48;
           hitSurface = true;
           hitNx = 0; hitNy = 0; hitNz = -1;
@@ -2525,6 +2899,7 @@ export class BrowserRoomSimulation {
   }
 
   private getFloorHeightAt(x: number, z: number): number {
+    if (this.concertArena?.active) return getConcertArenaFloorY(x, z);
     if (z < -5.35 && Math.abs(x) < 2.95) return COURTROOM_BOUNDS.daisY;
     if (z < -5.35 && x > -4.6 && x < -2.6) return COURTROOM_BOUNDS.witnessY;
     return 0;

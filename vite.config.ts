@@ -52,6 +52,48 @@ export default defineConfig(() => {
           );
         },
       },
+      // Scans root "songs/" folder for audio tracks, exposes virtual:songs-manifest,
+      // and copies them into dist/songs/ for static builds.
+      {
+        name: 'songs-manifest-plugin',
+        resolveId(id: string) {
+          if (id === 'virtual:songs-manifest') return '\0virtual:songs-manifest';
+          return null;
+        },
+        load(id: string) {
+          if (id !== '\0virtual:songs-manifest') return null;
+          const songsDir = path.resolve(__dirname, 'songs');
+          let files: string[] = [];
+          if (fs.existsSync(songsDir)) {
+            files = fs
+              .readdirSync(songsDir)
+              .filter((f) => /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(f) && !f.startsWith('.'))
+              .sort()
+              .map((f) => `songs/${encodeURIComponent(f)}`);
+          }
+          return `export default ${JSON.stringify(files)};`;
+        },
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const songsDir = path.resolve(__dirname, 'songs');
+          const distSongs = path.resolve(__dirname, 'dist/songs');
+          if (!fs.existsSync(songsDir) || !fs.existsSync(path.resolve(__dirname, 'dist'))) {
+            return;
+          }
+          fs.mkdirSync(distSongs, {recursive: true});
+          const files = fs
+            .readdirSync(songsDir)
+            .filter((f) => /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(f) && !f.startsWith('.'))
+            .sort();
+          for (const f of files) {
+            fs.copyFileSync(path.join(songsDir, f), path.join(distSongs, f));
+          }
+          fs.writeFileSync(
+            path.join(distSongs, 'manifest.json'),
+            JSON.stringify({songs: files.map((f) => `songs/${encodeURIComponent(f)}`)}, null, 2)
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

@@ -285,6 +285,11 @@ export default function App() {
           setSnapshot((prev) => (prev ? { ...prev, smokeBomb: msg.event } : prev));
           break;
         }
+        case 'effect:concert': {
+          engine?.triggerConcertEffect(msg.concertArena);
+          setSnapshot((prev) => (prev ? { ...prev, concertArena: msg.concertArena } : prev));
+          break;
+        }
         case 'effect:clearBlood': {
           engine?.clearBlood();
           break;
@@ -601,6 +606,9 @@ export default function App() {
   const isHost = Boolean(
     snapshot && primaryId && (snapshot.hostId === primaryId || snapshot.hostId === localPlayerId)
   );
+  const isJudge = Boolean(
+    snapshot && localPlayerId && (snapshot.judgeId === localPlayerId || localPlayer?.role === 'judge')
+  );
   const isSuer = Boolean(snapshot && localPlayerId && snapshot.suerId === localPlayerId);
   const hostName = snapshot?.players.find((p) => p.id === snapshot.hostId)?.name ?? 'Host';
   const suerName = snapshot?.players.find((p) => p.id === snapshot.suerId)?.name ?? 'the Suer';
@@ -614,8 +622,10 @@ export default function App() {
       ? suerTargetId
       : suerTargets[0]?.id ?? '';
 
+  const concertActive = Boolean(snapshot?.concertArena?.active);
+
   const showSuerChooser = Boolean(
-    snapshot && snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen
+    snapshot && snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen && !concertActive
   );
   const showRoleChooser = Boolean(
     snapshot?.activeLawsuit &&
@@ -963,8 +973,86 @@ export default function App() {
             </div>
           )}
 
+          {/* Concert Arena Stage Bar (Judge START / SKIP + Now Playing banner) */}
+          {snapshot.concertArena?.active && (
+            <div
+              className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-2 sm:gap-3 rounded-xl border border-cyan-400/55 px-3 sm:px-4 py-2 text-xs text-white shadow-2xl max-w-[94vw]"
+              style={{
+                background: 'linear-gradient(90deg, rgba(10, 14, 32, 0.94), rgba(24, 14, 42, 0.94))',
+              }}
+            >
+              {snapshot.concertArena.phase === 'intro' ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="text-base leading-none">🏟️</span>
+                    <span>
+                      <span className="font-extrabold text-amber-300">CONCERT ARENA</span>
+                      <span className="text-slate-300 ml-1.5">
+                        · Judge <span className="font-bold text-white">{snapshot.concertArena.judgeName}</span> has the stage
+                      </span>
+                    </span>
+                  </div>
+                  {isJudge ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        audioRef.current?.unlock();
+                        send({ type: 'judge:concertStartShow' });
+                      }}
+                      className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold px-3.5 py-1.5 cursor-pointer shadow-lg transition-transform hover:scale-105 active:scale-95"
+                    >
+                      ▶ START
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-amber-200/80">Waiting for Judge START…</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2 max-w-[64vw] sm:max-w-[340px]">
+                    <span className="text-base leading-none">🎤</span>
+                    <div className="truncate">
+                      <span className="font-extrabold text-cyan-300">
+                        {snapshot.concertArena.performerName ?? 'Performer'}
+                      </span>
+                      <span className="text-slate-300 ml-1.5">
+                        · ♪ {snapshot.concertArena.songTitle ?? 'Concert Track'}
+                      </span>
+                    </div>
+                  </div>
+                  {isJudge && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          audioRef.current?.unlock();
+                          send({ type: 'judge:concertSkip' });
+                        }}
+                        className="rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold px-3 py-1 cursor-pointer shadow-md transition-transform hover:scale-105 active:scale-95"
+                        title="Pick new random performer & random song"
+                      >
+                        ⏭ SKIP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          audioRef.current?.unlock();
+                          send({ type: 'judge:concertSkip', keepPerformer: true });
+                        }}
+                        className="rounded-lg border border-cyan-400/50 bg-cyan-950/80 hover:bg-cyan-900 text-cyan-100 font-bold px-2.5 py-1 cursor-pointer shadow-md transition-transform hover:scale-105 active:scale-95"
+                        title="Switch to another random song"
+                      >
+                        🎵 Next Song
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {/* Host-controlled Lobby Bar before court starts */}
-          {!snapshot.lobbyStarted && (
+          {!snapshot.lobbyStarted && !concertActive && (
             <div
               className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 rounded-lg border border-[#d4a24c]/40 px-4 py-2 text-xs text-[#f5efe4] whitespace-nowrap"
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.92)' }}
@@ -1005,7 +1093,7 @@ export default function App() {
           )}
 
           {/* After court starts: wait banner for non-suers while Suer picks the lawsuit */}
-          {snapshot.lobbyStarted && !snapshot.activeLawsuit && !isSuer && (
+          {snapshot.lobbyStarted && !snapshot.activeLawsuit && !isSuer && !concertActive && (
             <div
               className="fixed top-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-[#d4a24c]/35 px-4 py-1.5 text-xs text-[#f5efe4] whitespace-nowrap"
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.88)' }}
@@ -1017,7 +1105,7 @@ export default function App() {
           )}
 
           {/* Solo Mode reminder when another local puppet still needs to pick Witness or Lawyer */}
-          {pendingLocalRolePlayer && (
+          {pendingLocalRolePlayer && !concertActive && (
             <div
               className="fixed top-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-sky-400/40 px-4 py-1.5 text-xs text-[#f5efe4] whitespace-nowrap"
               style={{ backgroundColor: 'rgba(20, 15, 12, 0.90)' }}
@@ -1029,7 +1117,7 @@ export default function App() {
           )}
 
           {/* Solo Mode reminder when another local puppet is being asked for a Bribe */}
-          {pendingLocalBribePlayer && !pendingLocalRolePlayer && (
+          {pendingLocalBribePlayer && !pendingLocalRolePlayer && !concertActive && (
             <div
               className="fixed top-16 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-emerald-400/45 px-4 py-1.5 text-xs text-[#f5efe4] whitespace-nowrap"
               style={{ backgroundColor: 'rgba(14, 24, 18, 0.92)' }}
@@ -1040,7 +1128,7 @@ export default function App() {
           )}
 
           {/* Floating Lawsuit Chooser right in front of the Suer when court is in session */}
-          {snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen && (
+          {snapshot.lobbyStarted && !snapshot.activeLawsuit && isSuer && !drawerOpen && !concertActive && (
             <form
               onSubmit={handleSuerSubmit}
               className="fixed top-20 left-1/2 -translate-x-1/2 z-30 w-[min(420px,92vw)] rounded-xl border border-[#d4a24c]/45 p-4 space-y-3 shadow-2xl"
@@ -1573,6 +1661,7 @@ export default function App() {
             bribeActive={Boolean(snapshot.bribe?.active)}
             boomboxActive={Boolean(snapshot.boombox?.active)}
             smokeBombActive={Boolean(snapshot.smokeBomb?.active)}
+            concertActive={concertActive}
             onStartLieDetector={(targetId) => {
               send({ type: 'lieDetector:start', targetId });
             }}
@@ -1593,6 +1682,13 @@ export default function App() {
             onSmokeBomb={() => {
               audioRef.current?.unlock();
               send({ type: 'judge:smokeBomb' });
+            }}
+            onStartConcert={() => {
+              audioRef.current?.unlock();
+              send({ type: 'judge:startConcert' });
+            }}
+            onEndConcert={() => {
+              send({ type: 'judge:endConcert' });
             }}
             onReturnBench={() => {
               send({ type: 'judge:returnBench' });

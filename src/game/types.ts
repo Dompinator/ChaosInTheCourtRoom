@@ -271,8 +271,22 @@ export interface RoomSnapshot {
   paparazzi?: PaparazziEventState | null;
   boombox?: BoomboxState | null;
   smokeBomb?: SmokeBombEventState | null;
+  concertArena?: ConcertArenaState | null;
   wallPictures?: string[];
   serverTime: number;
+}
+
+export interface ConcertArenaState {
+  active: boolean;
+  phase: 'intro' | 'performing';
+  startedAt: number;
+  judgeId: string;
+  judgeName: string;
+  performerId: string | null;
+  performerName: string | null;
+  songPath: string | null;
+  songTitle: string | null;
+  songStartedAt: number;
 }
 
 export interface SmokeBombEventState {
@@ -604,6 +618,10 @@ export type ClientMessage =
   | { type: 'judge:toggleBoombox' }
   | { type: 'judge:fart'; targetId: string }
   | { type: 'judge:smokeBomb' }
+  | { type: 'judge:startConcert' }
+  | { type: 'judge:concertStartShow' }
+  | { type: 'judge:concertSkip'; keepPerformer?: boolean }
+  | { type: 'judge:endConcert' }
   | { type: 'player:emote'; emote: EmoteKind }
   | { type: 'player:skin'; skin: PlayerSkin }
   | { type: 'player:reenter' }
@@ -639,6 +657,7 @@ export type ServerMessage =
   | { type: 'effect:boombox'; boombox: BoomboxState | null }
   | { type: 'effect:fart'; targetId: string; targetName: string; x: number; y: number; z: number; yaw: number }
   | { type: 'effect:smokeBomb'; event: SmokeBombEventState }
+  | { type: 'effect:concert'; concertArena: ConcertArenaState | null }
   | { type: 'effect:clearBlood' }
   | { type: 'effect:verdict'; record: VerdictRecord; defendantId: string; defendantPos: Vec3; eliminatedUntil: number; paparazzi?: boolean }
   | { type: 'effect:paparazziStart'; event: PaparazziEventState }

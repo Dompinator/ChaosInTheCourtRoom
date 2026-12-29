@@ -1,3 +1,5 @@
+import { resolveSongUrl } from './concertSongs';
+
 /**
  * Procedural Web Audio synthesizer for Chaotic Courtroom SFX.
  * Features a real convolution reverb hall impulse response for loud, authentic courtroom gavel cracks.
@@ -27,6 +29,20 @@ export class CourtroomAudio {
   private boomboxFallbackTimer: number | null = null;
   private boomboxFallbackOscs: OscillatorNode[] = [];
 
+  // Concert Arena music playback + 16-band EQ analyser state
+  private concertActive = false;
+  private concertSongPath: string | null = null;
+  private concertAudio: HTMLAudioElement | null = null;
+  private concertSource: MediaElementAudioSourceNode | null = null;
+  private concertGain: GainNode | null = null;
+  private concertAnalyser: AnalyserNode | null = null;
+  private concertLimiter: DynamicsCompressorNode | null = null;
+  private concertFreqData: Uint8Array<ArrayBuffer> | null = null;
+  private concertAvgEnergy = 0;
+  private concertBeatEnvelope = 0;
+  private concertFallbackTimer: number | null = null;
+  private concertFallbackOscs: OscillatorNode[] = [];
+
   public setPitchOctaveUp(active: boolean): void {
     if (this.octaveUpActive === active) return;
     this.octaveUpActive = active;
@@ -35,6 +51,14 @@ export class CourtroomAudio {
       try {
         this.boomboxAudio.preservesPitch = false;
         this.boomboxAudio.playbackRate = active ? 1.48 : 1.0;
+      } catch {
+        // Ignore if unsupported
+      }
+    }
+    if (this.concertAudio) {
+      try {
+        this.concertAudio.preservesPitch = false;
+        this.concertAudio.playbackRate = active ? 1.48 : 1.0;
       } catch {
         // Ignore if unsupported
       }
@@ -116,6 +140,9 @@ export class CourtroomAudio {
     this.volume = Math.max(0, Math.min(1.5, v));
     if (this.masterGain) {
       this.masterGain.gain.value = this.volume;
+    }
+    if (this.concertGain) {
+      this.concertGain.gain.value = this.volume <= 0.001 ? 0 : Math.min(1.35, 0.82 * this.volume);
     }
   }
 
@@ -1406,8 +1433,265 @@ export class CourtroomAudio {
     });
   }
 
+  public startConcertSong(songPath: string, _songStartedAt?: number): void {
+    this.stopConcertSong();
+    this.concertActive = true;
+    this.concertSongPath = songPath;
+    this.concertAvgEnergy = 0;
+    this.concertBeatEnvelope = 0.45;
+
+    const ctx = this.unlock();
+    if (!this.concertLimiter) {
+      this.concertLimiter = ctx.createDynamicsCompressor();
+      this.concertLimiter.threshold.value = -3;
+      this.concertLimiter.knee.value = 5;
+      this.concertLimiter.ratio.value = 12;
+      this.concertLimiter.attack.value = 0.002;
+      this.concertLimiter.release.value = 0.1;
+      this.concertLimiter.connect(ctx.destination);
+    }
+    if (!this.concertAnalyser) {
+      this.concertAnalyser = ctx.createAnalyser();
+      this.concertAnalyser.fftSize = 256;
+      this.concertAnalyser.smoothingTimeConstant = 0.62;
+      this.concertFreqData = new Uint8Array(this.concertAnalyser.frequencyBinCount);
+      this.concertAnalyser.connect(this.concertLimiter);
+    }
+    if (!this.concertGain) {
+      this.concertGain = ctx.createGain();
+      this.concertGain.connect(this.concertAnalyser);
+    }
+    this.concertGain.gain.value = this.volume <= 0.001 ? 0 : Math.min(1.35, 0.82 * this.volume);
+
+    const startProceduralConcert = (styleKey: string) => {
+      if (!this.concertActive || !this.concertGain || this.concertFallbackTimer !== null) return;
+      const stepMs =
+        styleKey.includes('festival') ? 190 : styleKey.includes('funk') ? 215 : styleKey.includes('neon') ? 230 : 210;
+      const bassProgression = styleKey.includes('funk')
+        ? [82.41, 82.41, 110, 98, 123.47, 110, 98, 73.42]
+        : styleKey.includes('neon')
+          ? [65.41, 65.41, 77.78, 87.31, 98, 87.31, 77.78, 58.27]
+          : styleKey.includes('festival')
+            ? [55, 55, 65.41, 55, 73.42, 65.41, 82.41, 49]
+            : [73.42, 73.42, 87.31, 98, 110, 98, 87.31, 65.41];
+      const leadNotes = styleKey.includes('funk')
+        ? [329.63, 392, 440, 523.25, 493.88, 392, 440, 587.33]
+        : styleKey.includes('neon')
+          ? [261.63, 311.13, 392, 466.16, 523.25, 392, 311.13, 293.66]
+          : styleKey.includes('festival')
+            ? [220, 261.63, 329.63, 440, 523.25, 440, 392, 329.63]
+            : [293.66, 349.23, 440, 523.25, 587.33, 440, 392, 349.23];
+
+      let step = 0;
+      const triggerStep = () => {
+        if (!this.concertActive || !this.ctx || !this.concertGain) return;
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+        const t = this.ctx.currentTime;
+        const p = this.pitchScale;
+
+        // Kick on even 4-on-the-floor beats
+        if (step % 2 === 0) {
+          const kick = this.ctx.createOscillator();
+          const kickG = this.ctx.createGain();
+          kick.type = 'sine';
+          kick.frequency.setValueAtTime(132, t);
+          kick.frequency.exponentialRampToValueAtTime(38, t + 0.14);
+          kickG.gain.setValueAtTime(0.95, t);
+          kickG.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+          kick.connect(kickG);
+          kickG.connect(this.concertGain);
+          kick.start(t);
+          kick.stop(t + 0.24);
+          this.concertFallbackOscs.push(kick);
+        }
+
+        // Snare / clap snap on 2 & 4
+        if (step % 4 === 2) {
+          const len = Math.max(1, Math.floor(this.ctx.sampleRate * 0.09));
+          const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+          const ch = buf.getChannelData(0);
+          for (let i = 0; i < len; i++) {
+            ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.8);
+          }
+          const src = this.ctx.createBufferSource();
+          src.buffer = buf;
+          const hp = this.ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = 1100;
+          const sg = this.ctx.createGain();
+          sg.gain.setValueAtTime(0.32, t);
+          sg.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+          src.connect(hp);
+          hp.connect(sg);
+          sg.connect(this.concertGain);
+          src.start(t);
+        }
+
+        // Pumping concert bassline
+        const barIdx = Math.floor(step / 2) % bassProgression.length;
+        const bass = this.ctx.createOscillator();
+        const bassLp = this.ctx.createBiquadFilter();
+        const bassG = this.ctx.createGain();
+        bass.type = styleKey.includes('neon') ? 'sawtooth' : 'triangle';
+        bass.frequency.setValueAtTime(bassProgression[barIdx] * p, t);
+        bassLp.type = 'lowpass';
+        bassLp.frequency.setValueAtTime(640 * p, t);
+        bassLp.frequency.exponentialRampToValueAtTime(190 * p, t + 0.16);
+        bassG.gain.setValueAtTime(0.38, t);
+        bassG.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+        bass.connect(bassLp);
+        bassLp.connect(bassG);
+        bassG.connect(this.concertGain);
+        bass.start(t);
+        bass.stop(t + 0.19);
+        this.concertFallbackOscs.push(bass);
+
+        // Melodic arena synth / guitar arp
+        if (step % 2 === 0 || step % 4 === 3) {
+          const lead = this.ctx.createOscillator();
+          const leadG = this.ctx.createGain();
+          lead.type = styleKey.includes('arena') ? 'sawtooth' : styleKey.includes('funk') ? 'square' : 'triangle';
+          lead.frequency.setValueAtTime(leadNotes[step % leadNotes.length] * p, t);
+          leadG.gain.setValueAtTime(0.14, t);
+          leadG.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+          lead.connect(leadG);
+          leadG.connect(this.concertGain);
+          lead.start(t);
+          lead.stop(t + 0.17);
+          this.concertFallbackOscs.push(lead);
+        }
+
+        if (this.concertFallbackOscs.length > 24) {
+          this.concertFallbackOscs = this.concertFallbackOscs.slice(-12);
+        }
+        step++;
+      };
+      triggerStep();
+      this.concertFallbackTimer = window.setInterval(triggerStep, stepMs);
+    };
+
+    if (songPath.startsWith('procedural:')) {
+      startProceduralConcert(songPath);
+      return;
+    }
+
+    try {
+      const el = new Audio(resolveSongUrl(songPath));
+      el.crossOrigin = 'anonymous';
+      el.loop = true;
+      el.volume = 1.0;
+      el.preload = 'auto';
+      if (this.octaveUpActive) {
+        try {
+          el.preservesPitch = false;
+          el.playbackRate = 1.48;
+        } catch {}
+      }
+
+      const source = ctx.createMediaElementSource(el);
+      source.connect(this.concertGain);
+      this.concertAudio = el;
+      this.concertSource = source;
+
+      el.addEventListener(
+        'error',
+        () => {
+          if (!this.concertActive || this.concertSongPath !== songPath) return;
+          startProceduralConcert('procedural:arena_rock');
+        },
+        { once: true }
+      );
+
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          if (!this.concertActive || this.concertSongPath !== songPath) return;
+          if (err && (err.name === 'NotSupportedError' || err.name === 'MediaError')) {
+            startProceduralConcert('procedural:arena_rock');
+          }
+        });
+      }
+    } catch {
+      startProceduralConcert('procedural:arena_rock');
+    }
+  }
+
+  public stopConcertSong(): void {
+    this.concertActive = false;
+    this.concertSongPath = null;
+    this.concertBeatEnvelope = 0;
+    if (this.concertFallbackTimer !== null) {
+      window.clearInterval(this.concertFallbackTimer);
+      this.concertFallbackTimer = null;
+    }
+    for (const osc of this.concertFallbackOscs) {
+      try {
+        osc.stop();
+      } catch {}
+    }
+    this.concertFallbackOscs = [];
+    if (this.concertAudio) {
+      try {
+        this.concertAudio.pause();
+        this.concertAudio.removeAttribute('src');
+        this.concertAudio.load();
+      } catch {}
+      this.concertAudio = null;
+    }
+    if (this.concertSource) {
+      try {
+        this.concertSource.disconnect();
+      } catch {}
+      this.concertSource = null;
+    }
+  }
+
+  public getConcertBeatStrength(): number {
+    if (!this.concertActive || !this.concertAnalyser || !this.concertFreqData) return 0;
+    this.concertAnalyser.getByteFrequencyData(this.concertFreqData);
+    const data = this.concertFreqData;
+    let subSum = 0;
+    const bins = Math.min(10, data.length);
+    for (let i = 0; i < bins; i++) {
+      const w = i < 4 ? 1.5 : 0.85;
+      subSum += (data[i] / 255) * w;
+    }
+    const energy = subSum / Math.max(1, bins);
+    this.concertAvgEnergy = this.concertAvgEnergy * 0.86 + energy * 0.14;
+    const transient = Math.max(0, energy - this.concertAvgEnergy * 0.9);
+    const targetBeat = Math.min(1, energy * 0.72 + transient * 2.2);
+    if (targetBeat > this.concertBeatEnvelope) {
+      this.concertBeatEnvelope = this.concertBeatEnvelope * 0.35 + targetBeat * 0.65;
+    } else {
+      this.concertBeatEnvelope *= 0.88;
+    }
+    return Math.max(0, Math.min(1, this.concertBeatEnvelope));
+  }
+
+  public fillConcertEqBands(outBands: number[]): void {
+    if (!this.concertActive || !this.concertAnalyser || !this.concertFreqData) {
+      outBands.fill(0.14);
+      return;
+    }
+    const data = this.concertFreqData;
+    const count = outBands.length;
+    for (let b = 0; b < count; b++) {
+      const idx = Math.min(data.length - 1, Math.floor(1 + b * 3.2));
+      const v1 = data[idx] / 255;
+      const v2 = data[Math.min(data.length - 1, idx + 1)] / 255;
+      outBands[b] = Math.max(0.1, Math.min(1, (v1 + v2) * 0.6));
+    }
+  }
+
   public dispose(): void {
+    this.disposedCleanup();
+  }
+
+  private disposedCleanup(): void {
     this.stopBoombox();
+    this.stopConcertSong();
     if (this.fireNoiseSrc) {
       try {
         this.fireNoiseSrc.stop();

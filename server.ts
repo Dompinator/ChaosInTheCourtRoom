@@ -16,6 +16,7 @@ async function start() {
   const server = http.createServer(app);
   const courtroomServer = new CourtroomServer();
   const picturesDir = path.resolve(process.cwd(), 'pictures');
+  const songsDir = path.resolve(process.cwd(), 'songs');
 
   // Serve root boomboxsong.mp3 directly from project root (or public/) so GitHub mp3 drops work immediately
   app.get('/boomboxsong.mp3', (_req, res) => {
@@ -37,8 +38,9 @@ async function start() {
     res.status(404).end();
   });
 
-  // Serve root pictures/ folder directly so adding/removing images takes effect immediately
+  // Serve root pictures/ and songs/ folders directly so adding/removing assets takes effect immediately
   app.use('/pictures', express.static(picturesDir));
+  app.use('/songs', express.static(songsDir));
 
   app.get('/api/pictures', (_req, res) => {
     try {
@@ -52,6 +54,21 @@ async function start() {
       res.json({ pictures: files });
     } catch {
       res.json({ pictures: [] });
+    }
+  });
+
+  app.get('/api/songs', (_req, res) => {
+    try {
+      const files = fs.existsSync(songsDir)
+        ? fs
+            .readdirSync(songsDir)
+            .filter((f) => /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(f) && !f.startsWith('.'))
+            .sort()
+            .map((f) => `songs/${encodeURIComponent(f)}`)
+        : [];
+      res.json({ songs: files });
+    } catch {
+      res.json({ songs: [] });
     }
   });
 
